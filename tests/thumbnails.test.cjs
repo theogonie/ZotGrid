@@ -470,7 +470,7 @@ function diskFixture(t, options = {}) {
       if(state.holdWrites)await new Promise(resolve=>state.pendingWrites.push(resolve));
       state.files.set(path,{bytes:new Uint8Array(bytes),modified:Date.now()});
     },
-    async remove(path) { state.files.delete(path); },
+    async remove(path, options) { if (options?.recursive) (state.removedFolders ||= []).push(path); else state.files.delete(path); },
     async getChildren() { return [...state.files.keys()]; },
     async setModificationTime(path) { const f=state.files.get(path);if(f)f.modified=Date.now(); }
   } };
@@ -528,10 +528,38 @@ test('changed source fingerprint misses disk cache and corrupted PNG regenerates
   const {state,create,attachment}=diskFixture(t);
   let engine=create();await engine.get(attachment());engine.destroy();state.modified++;
   engine=create();await engine.get(attachment());assert.equal(state.renders,2);assert.equal(state.files.size,2);engine.destroy();
-  const latest=[...state.files.values()].at(-1);latest.bytes[40]^=1;
+  const latest=[...state.files.values()].at(-1);latest.bytes[1]^=1;
   engine=create();const image=await engine.get(attachment());
-  assert.ok(image?.src);assert.equal(state.renders,3,'CRC failure falls back to rendering');
+  assert.ok(image?.src);assert.equal(state.renders,3,'a file that is not an image falls back to rendering');
   assert.ok(engine._pngDimensions([...state.files.values()].at(-1).bytes));
+});
+
+test('a cache file is recognised by its first bytes, and one that fails to decode is discarded on request', async t => {
+  const {state,create,attachment}=diskFixture(t);
+  let engine=create();await engine.get(attachment());engine.destroy();
+  // Damage past the header is only seen when the image is decoded: the grid then reports it.
+  const file=[...state.files.values()][0];file.bytes[40]^=1;
+  engine=create();const shown=await engine.get(attachment());
+  assert.ok(shown?.src.startsWith('file:'));assert.equal(state.renders,1);
+  await engine.discard(1);
+  assert.equal(state.files.size,0,'the damaged file is removed');assert.equal(engine.peek(attachment()),undefined);
+  assert.ok((await engine.get(attachment()))?.src);assert.equal(state.renders,2,'and the preview is drawn again');
+});
+
+test('a WebP cache file announces its size in its header, whatever its kind', async t => {
+  const {create}=diskFixture(t,{diskFormat:'webp'});const engine=create();
+  const riff=(kind,body)=>Buffer.concat([Buffer.from('RIFF'),Buffer.from([0,0,0,0]),Buffer.from('WEBP'),Buffer.from(kind),Buffer.from([0,0,0,0]),Buffer.from(body),Buffer.alloc(12)]);
+  // Lossy, as Zotero's engine writes it: frame tag, start code, 14-bit width and height.
+  assert.deepEqual({...engine._dimensions(riff('VP8 ',[0x50,0x0f,0x01,0x9d,0x01,0x2a,0x80,0x02,0xa4,0x01]))},{width:640,height:420});
+  // Lossless: signature, then width-1 and height-1 on 14 bits each.
+  const bits=(566-1)|((800-1)<<14);
+  assert.deepEqual({...engine._dimensions(riff('VP8L',[0x2f,bits&255,(bits>>8)&255,(bits>>16)&255,(bits>>24)&255,0,0,0,0,0]))},{width:566,height:800});
+  // Extended: flags, then width-1 and height-1 on 24 bits each.
+  assert.deepEqual({...engine._dimensions(riff('VP8X',[0,0,0,0,799&255,799>>8,0,599&255,599>>8,0]))},{width:800,height:600});
+  assert.equal(engine._dimensions(riff('VP8 ',[0x50,0x0f,0x01,0x9d,0x01,0x2b,0x80,0x02,0xa4,0x01])),null,'wrong start code');
+  assert.equal(engine._dimensions(riff('VP8X',[0,0,0,0,800&255,800>>8,0,10,0,0])),null,'larger than a preview');
+  assert.equal(engine._dimensions(Buffer.from('not an image at all, only some text here')),null);
+  assert.match(engine._diskPath('key'),/\/v2\/[0-9a-f]{32}\.webp$/);
 });
 
 test('optional disk-cache failure leaves normal rendering and memory caching available', async t => {
@@ -584,10 +612,10 @@ test('pruning removes only aged owned atomic-write leftovers', async t => {
   const path=[...state.files.keys()][0];const bytes=testPNG();
   state.files.set(path+'.oldwriter.tmp',{bytes,modified:Date.now()-2*24*3600000});
   state.files.set(path+'.livewriter.tmp',{bytes,modified:Date.now()});
-  state.files.set('/profile/cache/zoteroThumbLibrary/v1/unrelated.tmp',{bytes,modified:0});
+  state.files.set('/profile/cache/zoteroThumbLibrary/v2/unrelated.tmp',{bytes,modified:0});
   await engine._pruneDisk();
   assert.ok(!state.files.has(path+'.oldwriter.tmp'));assert.ok(state.files.has(path+'.livewriter.tmp'));
-  assert.ok(state.files.has('/profile/cache/zoteroThumbLibrary/v1/unrelated.tmp'));
+  assert.ok(state.files.has('/profile/cache/zoteroThumbLibrary/v2/unrelated.tmp'));
 });
 
 test('far-scroll cache references survive memory eviction and the former 1000-file disk limit', async t => {
@@ -684,10 +712,10 @@ test('removed or changed PNGs recover within the same session and invalidate rea
   assert.ok((await engine.get(attachment(1)))?.src);
   assert.equal(state.renders, 2, 'an externally removed PNG is regenerated');
   const file = state.files.get(cachePath);
-  file.bytes[40] ^= 1;
+  file.bytes[1] ^= 1;
   file.modified++;
   assert.ok((await engine.get(attachment(1)))?.src);
-  assert.equal(state.renders, 3, 'changed cache files are checksummed and repaired');
+  assert.equal(state.renders, 3, 'a changed cache file that is no longer an image is repaired');
   assert.ok(engine._pngDimensions(state.files.get(cachePath).bytes));
   state.modified++;
   const changed = await engine.get(attachment(1));
@@ -857,4 +885,329 @@ test('lowering the disk limit while running prunes the cache, and raising it doe
   assert.equal(state.files.size, 2, 'only the two most recently used previews remain');
   assert.ok(state.files.has(engine._diskPath(engine._ready.get(4).key)));
   assert.ok(state.files.has(engine._diskPath(engine._ready.get(3).key)));
+});
+
+// ---- Two sizes, WebP, chosen files, covers, saved pages, a closer look, preparation ----
+
+// One render gives the full image and its reduced copy, as the renderer does with smallSize.
+function twoSizes(engine, state, { small = true } = {}) {
+  const full = testPNG(600, 800), reduced = testPNG(240, 320);
+  engine._render = async job => {
+    state.renders++;
+    return { src: "data:image/png;base64," + full.toString("base64"), width: 600, height: 800, attachmentID: job.attachmentID,
+      ...(small ? { small: { src: "data:image/png;base64," + reduced.toString("base64"), width: 240, height: 320 } } : {}) };
+  };
+  return { full, reduced };
+}
+
+test("a preview is kept in two sizes: one render, two files, and each size is served from its own", async t => {
+  const { state, create, attachment } = diskFixture(t, { smallSize: 320 });
+  const engine = create();
+  const { full, reduced } = twoSizes(engine, state);
+  const large = await engine.get(attachment(1));
+  assert.equal(state.renders, 1);
+  assert.deepEqual([...state.files.keys()].map(path => path.replace(/^.*\/[0-9a-f]{32}/, "")).sort(), [".png", ".s.png"]);
+  assert.match(large.src, /\/v2\/[0-9a-f]{32}\.png\?v=/);
+  assert.deepEqual([large.width, large.height], [600, 800]);
+  engine.setTier("small");
+  const small = await engine.get(attachment(1));
+  assert.equal(state.renders, 1, "the reduced copy was written by the first render");
+  assert.match(small.src, /\/v2\/[0-9a-f]{32}\.s\.png\?v=/);
+  assert.deepEqual([small.width, small.height], [240, 320]);
+  assert.equal(small.src.split(".s.png")[0], large.src.split(".png")[0], "both sizes share their name");
+  assert.equal(state.files.get(engine._diskPath(engine._ready.get(1).key)).bytes.length, reduced.length);
+  engine.setTier("large");
+  assert.equal((await engine.get(attachment(1))).src, large.src);
+  assert.equal(state.renders, 1);
+  // A request in the small size, with nothing on disk, also writes both.
+  engine.setTier("small");
+  const other = await engine.get(attachment(2));
+  assert.equal(state.renders, 2);
+  assert.equal(state.files.size, 4);
+  assert.deepEqual([other.width, other.height], [240, 320]);
+  assert.equal(full.length > reduced.length, true);
+});
+
+test("an image smaller than the reduced size is its own reduced copy, and no size is offered without smallSize", async t => {
+  const { state, create, attachment } = diskFixture(t, { smallSize: 320 });
+  const engine = create();
+  twoSizes(engine, state, { small: false });
+  engine.setTier("small");
+  const small = await engine.get(attachment(1));
+  assert.deepEqual([small.width, small.height], [600, 800]);
+  assert.equal(state.files.size, 2);
+  const plain = diskFixture(t);
+  const single = plain.create();
+  single.setTier("small");
+  assert.equal(single.tier, "large", "one size only unless a reduced size is configured");
+  await single.get(plain.attachment(1));
+  assert.equal(plain.state.files.size, 1);
+});
+
+test("pruning counts a preview once, whatever its number of files, and removes its files together", async t => {
+  const { state, create, attachment } = diskFixture(t, { smallSize: 320, maxDiskEntries: 2 });
+  const engine = create();
+  twoSizes(engine, state);
+  for (const id of [1, 2, 3]) await engine.get(attachment(id));
+  assert.equal(state.files.size, 6);
+  const now = Date.now();
+  const paths = id => [...state.files.keys()].filter(path => path.startsWith(engine._diskPath(engine._ready.get(id).key).replace(/\.png$/, "")));
+  for (const [id, age] of [[1, 3], [2, 2], [3, 1]]) for (const path of paths(id)) state.files.get(path).modified = now - age * 3600000;
+  // Only the reduced copy of the oldest preview was used since: the whole preview stays.
+  state.files.get(paths(1).find(path => path.endsWith(".s.png"))).modified = now;
+  const kept = [...paths(1), ...paths(3)].sort();
+  await engine._pruneDisk();
+  assert.deepEqual([...state.files.keys()].sort(), kept);
+  assert.deepEqual({ ...(await engine.diskUsage()) }, { previews: 2, bytes: [...state.files.values()].reduce((sum, file) => sum + file.bytes.length, 0) });
+  await engine.emptyDisk();
+  assert.equal(state.files.size, 0);
+  assert.deepEqual({ ...(await engine.diskUsage()) }, { previews: 0, bytes: 0 });
+});
+
+test("the cache is written in WebP when asked, and only that format is accepted from a render", async t => {
+  const { state, create, attachment } = diskFixture(t, { diskFormat: "webp" });
+  const engine = create();
+  const webp = Buffer.concat([Buffer.from("RIFF"), Buffer.from([0, 0, 0, 0]), Buffer.from("WEBPVP8 "), Buffer.from([0, 0, 0, 0]),
+    Buffer.from([0x50, 0x0f, 0x01, 0x9d, 0x01, 0x2a, 0x36, 0x02, 0x20, 0x03]), Buffer.alloc(40)]);
+  engine._render = async job => { state.renders++; return { src: "data:image/webp;base64," + webp.toString("base64"), width: 566, height: 800, attachmentID: job.attachmentID }; };
+  const shown = await engine.get(attachment(1));
+  assert.match(shown.src, /\/v2\/[0-9a-f]{32}\.webp\?v=/);
+  assert.deepEqual([shown.width, shown.height], [566, 800]);
+  engine.clear();
+  const again = await engine.get(attachment(1));
+  assert.equal(state.renders, 1);
+  assert.deepEqual([again.width, again.height], [566, 800], "the size is read from the file's header");
+  // An encoder that fell back to PNG gives a preview, kept in memory only.
+  engine._render = async job => { state.renders++; return { src: "data:image/png;base64," + testPNG().toString("base64"), width: 12, height: 20, attachmentID: job.attachmentID }; };
+  const fallback = await engine.get(attachment(2));
+  assert.ok(fallback.src.startsWith("data:image/png"));
+  assert.equal(state.files.size, 1);
+});
+
+test("the PNG cache folder of earlier versions is removed once the new one is ready", async t => {
+  const { state, create, attachment } = diskFixture(t);
+  const engine = create();
+  assert.equal(engine._legacyDirectory, "/profile/cache/zoteroThumbLibrary/v1");
+  assert.equal(engine._diskDirectory, "/profile/cache/zoteroThumbLibrary/v2");
+  await engine.get(attachment(1));
+  assert.deepEqual(state.removedFolders, ["/profile/cache/zoteroThumbLibrary/v1"]);
+  assert.equal(state.files.size, 1, "the new cache is untouched");
+});
+
+test("fileOf() chooses the attachment a parent item previews, in place of the best one", async t => {
+  const chosen = new Map();
+  const { engine, state, attachment } = fixture(t, { fileOf: item => chosen.get(item.id) });
+  let best = 0;
+  const parent = { id: 9, isAttachment: () => false, isRegularItem: () => true,
+    getBestAttachment: async () => { best++; return attachment(101); } };
+  assert.equal((await engine.get(parent)).attachmentID, 101);
+  assert.equal(best, 1);
+  chosen.set(9, attachment(202));
+  const picked = await engine.get(parent);
+  assert.equal(picked.attachmentID, 202);
+  assert.equal(best, 1, "the best attachment is not asked for when one is chosen");
+  assert.equal(engine.status(9).attachmentID, 202);
+  assert.equal(state.renders, 2);
+});
+
+test("coverOf() gives a book without a preview of its own a cover, and is not asked otherwise", async t => {
+  const asked = [];
+  const { engine, state, attachment } = fixture(t, { coverOf: async (item, reason) => {
+    asked.push([item.id, reason]);
+    return item.id === 5 ? { path: "/covers/9780000000002.jpg", mime: "image/jpeg" } : null;
+  } });
+  const book = (id, best) => ({ id, isAttachment: () => false, isRegularItem: () => true, getBestAttachment: async () => best });
+  const cover = await engine.get(book(5, null));
+  assert.ok(cover?.src);
+  assert.equal(cover.attachmentID, null);
+  assert.equal(state.renderOptions.mime, "image/jpeg");
+  assert.deepEqual(state.readPaths, ["/covers/9780000000002.jpg"]);
+  assert.deepEqual({ ...engine.status(5) }, { online: true, mime: "image/jpeg", page: 1, reason: null, pages: undefined });
+  assert.equal(await engine.get(book(6, null)), null);
+  assert.equal(engine.status(6).reason, "noAttachment");
+  // A link, an unsupported file: the cover is asked for with the reason.
+  assert.equal(await engine.get(book(7, { ...attachment(70), isFileAttachment: () => false })), null);
+  assert.deepEqual(asked, [[5, "noAttachment"], [6, "noAttachment"], [7, "link"]]);
+  await engine.get(book(8, attachment(80)));
+  assert.equal(asked.length, 3, "an item with its own preview never asks");
+  await engine.get(attachment(90));
+  await engine.get({ id: 11, isAttachment: () => false, isRegularItem: () => false });
+  assert.equal(asked.length, 3, "nor does a file on its own, or a note");
+});
+
+test("a saved web page is drawn by the snapshot renderer, and is unsupported without one", async t => {
+  const calls = [];
+  const snapshots = { async render(options) { calls.push(options); return { src: "data:image/png;base64,abc", width: 600, height: 800 }; }, destroy() { calls.push("destroyed"); } };
+  const page = id => ({ id, attachmentContentType: "text/html", isAttachment: () => true, isSnapshotAttachment: () => true,
+    getFilePathAsync: async () => `/storage/page-${id}.html` });
+  const plain = fixture(t);
+  assert.equal(await plain.engine.get(page(1)), null);
+  assert.equal(plain.engine.status(1).reason, "unsupported");
+  const { engine, state } = fixture(t, { snapshots });
+  const drawn = await engine.get(page(2));
+  assert.equal(drawn.src, "data:image/png;base64,abc");
+  assert.equal(calls[0].path, "/storage/page-2.html");
+  assert.equal(calls[0].size, 800);
+  assert.equal(typeof calls[0].eligible, "function");
+  assert.equal(state.renders, 0, "the PDF renderer is not involved");
+  assert.equal(state.browsers.length, 0);
+  assert.deepEqual({ ...engine.status(2) }, { attachmentID: 2, mime: "text/html", filename: "", snapshot: true, page: 1, reason: null, pages: undefined });
+  snapshots.render = async () => null;
+  assert.equal(await engine.get(page(3)), null);
+  assert.equal(engine.status(3).reason, "failed");
+  engine.destroy();
+  assert.equal(calls.at(-1), "destroyed");
+});
+
+test("large() draws one page at its own size without the cache, and the newest call replaces the others", async t => {
+  const { engine, state, attachment } = fixture(t);
+  let seen = [];
+  rendererAnswers(engine, options => { seen.push(options); return { src: "data:image/png;base64,big", width: 1131, height: 1600, page: options.page || 1, pages: 12 }; });
+  const first = await engine.large(attachment(1), { page: 3, size: 1600 });
+  assert.deepEqual({ ...first }, { src: "data:image/png;base64,big", width: 1131, height: 1600, mime: "application/pdf", attachmentID: 1, page: 3, pages: 12 });
+  assert.equal(seen[0].maxWidth, 1600);
+  assert.equal(seen[0].page, 3);
+  assert.equal(seen[0].smallSize, undefined, "no reduced copy for a closer look");
+  assert.equal(engine._cache.size, 0);
+  assert.equal(engine.peek(attachment(1)), undefined);
+  // The grid's lanes are untouched: a closer look has its own renderer.
+  assert.ok(engine._renderers.every(lane => lane.browser === null));
+  // The page chosen for the card is the default.
+  engine.pageOf = () => 7;
+  assert.equal((await engine.large(attachment(1))).page, 7);
+  seen = [];
+  const [older, newer] = await Promise.all([engine.large(attachment(1), { page: 1 }), engine.large(attachment(1), { page: 2 })]);
+  assert.equal(older, null);
+  assert.equal(newer.page, 2);
+  // A collection change cancels the grid's work, not a closer look in progress.
+  const pending = engine.large(attachment(1), { page: 5 });
+  engine.clearQueue();
+  assert.equal((await pending).page, 5);
+  assert.deepEqual({ ...(await engine.large({ ...attachment(2), attachmentContentType: "text/plain" })) },
+    { failure: "unsupported", attachmentID: 2, mime: "text/plain", filename: "", snapshot: false });
+  assert.equal(await engine.large(null), null);
+  assert.equal(state.renders, 0);
+});
+
+test("previews are prepared one at a time while the person is away, and never ahead of what the grid wants", async t => {
+  let idle = 0;
+  const { state, create, attachment } = diskFixture(t, { idleTime: () => idle, prepareIdle: 2000 });
+  const engine = create();
+  const progress = [];
+  const items = [1, 2, 3, 4].map(attachment);
+  await engine.get(items[0]);
+  assert.equal(state.renders, 1);
+  // From here on, the engine's timers are run by hand, one at a time.
+  const timers = [];
+  engine.window = { ...engine.window, setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; }, clearTimeout() {} };
+  const step = async () => {
+    const index = timers.findIndex(timer => timer.delay !== 1000 || engine._prepare);
+    const [next] = index < 0 ? [] : timers.splice(index, 1);
+    await next?.callback();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  engine.prepare(items, value => progress.push([value.done, value.total]));
+  assert.equal(timers[0].delay, 500);
+  await step();
+  assert.equal(state.renders, 1, "nothing while the person is at the keyboard");
+  assert.equal(timers[0].delay, 1000);
+  idle = 5000;
+  await step();
+  assert.equal(state.renders, 1, "what is already known is skipped");
+  assert.deepEqual(progress, [[1, 4]]);
+  await step();
+  assert.equal(state.renders, 2);
+  assert.ok(engine._ready.has(2));
+  // A card asked for by the grid stops the preparation until it is served.
+  engine._queue.push({ consumers: [] });
+  await step();
+  assert.equal(state.renders, 2);
+  engine._queue.length = 0;
+  await step();
+  await step();
+  assert.equal(state.renders, 4);
+  assert.deepEqual(progress.at(-1), [4, 4]);
+  await step();
+  assert.equal(engine._prepare, null, "the list is finished");
+  // A change of collection stops it.
+  engine.prepare([attachment(5), attachment(6)]);
+  engine.clearQueue();
+  assert.equal(engine._prepare, null);
+  // Background work waits behind visible work in the queues.
+  const order = [];
+  const queued = [{ consumers: [{ requestedItemID: 1, background: true }] }, { consumers: [{ requestedItemID: 2 }] }, { consumers: [{ requestedItemID: 3 }] }];
+  engine._queue = queued.slice();
+  engine._priorityItems = new Set([3]);
+  engine._prioritizeQueues();
+  for (const job of engine._queue) order.push(job.consumers[0].requestedItemID);
+  assert.deepEqual(order, [3, 2, 1]);
+  engine._queue.length = 0;
+});
+
+// ---- Which file an item previews, read from memory ----
+
+test("the file an item previews is the one Zotero would open, read from memory and never from its database", async t => {
+  const { engine, attachment } = fixture(t);
+  const held = new Map();
+  engine.Zotero.Items = { get: id => held.get(id) || false };
+  engine.Zotero.Attachments = { LINK_MODE_LINKED_URL: 3 };
+  const file = (id, { type = "application/pdf", url = "", added = "2026-01-01 00:00:00", deleted = false, mode = 0 } = {}) => {
+    const one = { ...attachment(id), attachmentContentType: type, attachmentLinkMode: mode, deleted, dateAdded: added,
+      getField: name => name === "url" ? url : "" };
+    held.set(id, one);
+    return one;
+  };
+  let asked = 0;
+  const parent = (ids, url = "") => ({ id: 900, isAttachment: () => false, isRegularItem: () => true, getAttachments: () => ids,
+    getField: name => name === "url" ? url : "", getBestAttachment: async () => { asked++; return null; } });
+  const best = async (ids, url) => (await engine._bestAttachment(parent(ids, url)))?.id ?? null;
+
+  file(1, { type: "image/png", added: "2026-01-01 00:00:00" });
+  file(2, { added: "2026-03-01 00:00:00" });
+  file(3, { added: "2026-02-01 00:00:00" });
+  assert.equal(await best([1, 2, 3]), 3, "a PDF before another kind of file, and the oldest PDF first");
+  assert.equal(await best([3, 2, 1]), 3, "whatever the order they are listed in");
+  file(4, { type: "text/html", url: "https://example.org/a", added: "2026-05-01 00:00:00" });
+  file(5, { type: "image/png", url: "https://example.org/b", added: "2026-04-01 00:00:00" });
+  file(6, { type: "image/png", added: "2025-01-01 00:00:00" });
+  assert.equal(await best([4, 5, 6], "https://example.org/a"), 4, "among others, the file that has the item's own address");
+  assert.equal(await best([5, 6], "https://example.org/a"), 5, "then a file that has an address, as Zotero's own order has it");
+  assert.equal(await best([6, 1]), 6, "then the oldest");
+  file(7, { deleted: true, added: "2020-01-01 00:00:00" });
+  file(8, { mode: 3, added: "2020-01-01 00:00:00" });
+  assert.equal(await best([7, 8, 1]), 1, "not a file in the trash, nor a link to a web address");
+  assert.equal(await best([7, 8]), null);
+  assert.equal(await best([]), null);
+  // A file being saved: listed by its parent, not yet held, or held without its data.
+  assert.equal(await best([77, 1]), 1, "a file Zotero does not hold yet is passed over");
+  held.set(78, { id: 78, get attachmentContentType() { throw new Error("Item data not loaded"); } });
+  assert.equal(await best([78, 1]), 1, "and so is one whose data is not loaded");
+  assert.equal(await best([78]), null);
+  assert.equal(asked, 0, "Zotero's database is not asked");
+  // Through the engine: the preview is the one of that file.
+  assert.equal((await engine.get(parent([1, 2, 3]))).attachmentID, 3);
+  assert.equal(asked, 0);
+});
+
+test("while Zotero reads the files of an item again, the save in progress is waited for and its database is never asked", async t => {
+  const { engine, attachment } = fixture(t);
+  const held = new Map([[5, { ...attachment(5), attachmentLinkMode: 0, dateAdded: "2026-01-01 00:00:00", getField: () => "" }]]);
+  engine.Zotero.Items = { get: id => held.get(id) || false };
+  let saving = true, waited = 0, asked = 0;
+  engine.Zotero.DB = { waitForTransaction: async () => { waited++; saving = false; } };
+  const item = id => ({ id, isAttachment: () => false, isRegularItem: () => true, getField: () => "",
+    getAttachments: () => { if (saving) throw new Error("childItems not loaded"); return [5]; },
+    getBestAttachment: async () => { asked++; return attachment(5); } });
+  assert.equal((await engine.get(item(901))).attachmentID, 5);
+  assert.deepEqual([waited, asked], [1, 0]);
+  // Still out of reach after the save: no file for now, and still no question to the database.
+  engine.Zotero.DB = { waitForTransaction: async () => { waited++; } };
+  saving = true;
+  assert.equal(await engine.get(item(902)), null);
+  assert.equal(engine.status(902).reason, "noAttachment");
+  assert.deepEqual([waited, asked], [2, 0]);
+  // A thing that is not one of Zotero's items is asked as before.
+  const double = { id: 903, isAttachment: () => false, isRegularItem: () => true, getBestAttachment: async () => { asked++; return attachment(6); } };
+  assert.equal((await engine.get(double)).attachmentID, 6);
+  assert.equal(asked, 1);
 });

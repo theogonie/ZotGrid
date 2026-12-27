@@ -1,8 +1,8 @@
-#ziv-toggle, #ziv-captions { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 24px; width: 24px; min-width: 24px; height: 24px; min-height: 24px; margin: 0 2px; padding: 3px; border: 0; border-radius: 4px; color: inherit; background: transparent; font: inherit; cursor: default; appearance: none; }
-#ziv-toggle:hover, #ziv-captions:hover, #ziv-sort:hover:not(:disabled) { background: var(--fill-quinary, #8882); }
-#ziv-toggle:active, #ziv-captions:active, #ziv-sort:active:not(:disabled) { background: var(--fill-quarternary, #8883); }
-#ziv-toggle:focus-visible, #ziv-captions:focus-visible, #ziv-sort:focus-visible { outline: 2px solid var(--color-accent, var(--accent-blue, #4072e5)); outline-offset: 1px; }
-#ziv-toggle svg, #ziv-captions svg, #ziv-sort svg, .ziv-zoom svg { display: block; pointer-events: none; flex: none; }
+#ziv-toggle, #ziv-captions, #ziv-options { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 24px; width: 24px; min-width: 24px; height: 24px; min-height: 24px; margin: 0 2px; padding: 3px; border: 0; border-radius: 4px; color: inherit; background: transparent; font: inherit; cursor: default; appearance: none; }
+#ziv-toggle:hover, #ziv-captions:hover, #ziv-options:hover, #ziv-sort:hover:not(:disabled) { background: var(--fill-quinary, #8882); }
+#ziv-toggle:active, #ziv-captions:active, #ziv-options:active, #ziv-sort:active:not(:disabled) { background: var(--fill-quarternary, #8883); }
+#ziv-toggle:focus-visible, #ziv-captions:focus-visible, #ziv-options:focus-visible, #ziv-sort:focus-visible { outline: 2px solid var(--color-accent, var(--accent-blue, #4072e5)); outline-offset: 1px; }
+#ziv-toggle svg, #ziv-captions svg, #ziv-options svg, #ziv-sort svg, .ziv-zoom svg { display: block; pointer-events: none; flex: none; }
 
 #ziv-root { --ziv-accent: var(--color-accent, var(--accent-blue, #4072e5)); --ziv-muted: var(--fill-secondary, #71757c); position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--material-background, #fff); color: var(--fill-primary, #222); font: 13px system-ui, sans-serif; z-index: 1; }
 #ziv-root[hidden] { display: none !important; }
@@ -15,7 +15,7 @@
 #ziv-sort:disabled { opacity: .55; }
 .ziv-sort-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ziv-sort-arrow { display: flex; flex: none; }
-#ziv-captions { margin: 0; color: var(--ziv-muted); }
+#ziv-captions, #ziv-options { margin: 0; color: var(--ziv-muted); }
 #ziv-captions[aria-pressed="true"] { background: var(--fill-quinary, #8882); color: inherit; }
 .ziv-zoom { display: flex; align-items: center; gap: 4px; color: var(--ziv-muted); }
 /* A quiet slider drawn the same way in light and dark themes. */
@@ -56,10 +56,15 @@
 
 /* The caption has a fixed height so rows stay uniform; a short title keeps its
    metadata directly beneath it and leaves the spare line at the bottom. */
-.ziv-caption { display: flex; flex-direction: column; align-items: center; flex: none; min-width: 0; height: 47px; margin-top: 6px; }
+.ziv-caption { display: flex; flex-direction: column; align-items: center; flex: none; min-width: 0; height: calc(32px + var(--ziv-lines, 1) * 15px); margin-top: 6px; }
 .ziv-title { box-sizing: border-box; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; flex: none; max-width: 100%; padding: 0 5px; border-radius: 4px; font-size: 12px; line-height: 16px; font-weight: 500; overflow-wrap: anywhere; }
 .ziv-meta { flex: none; max-width: 100%; margin-top: 1px; font-size: 11px; line-height: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ziv-muted); }
+.ziv-meta[hidden] { display: none; }
 .ziv-card[aria-selected="true"] .ziv-title { background: var(--ziv-accent); color: #fff; }
+
+/* A rectangle drawn from the empty space selects the cards it touches. */
+.ziv-marquee { position: absolute; z-index: 2; box-sizing: border-box; border: 1px solid var(--ziv-accent); border-radius: 2px; background: color-mix(in srgb, var(--ziv-accent) 14%, transparent); pointer-events: none; }
+.ziv-card[data-marquee="true"] .ziv-preview > * { outline: 3px solid color-mix(in srgb, var(--ziv-accent) 60%, transparent); }
 
 /* Titles hidden: bare previews centred in square cells. */
 #ziv-root[data-captions="false"] .ziv-card { padding: 0; border-radius: 4px; }
@@ -69,6 +74,28 @@
 /* Under its title, a bare tile names what it is once there is room for a second line. */
 #ziv-root[data-captions="false"] .ziv-placeholder-kind { display: none; font-weight: 400; font-size: 10px; }
 @container (min-height: 150px) { #ziv-root[data-captions="false"] .ziv-placeholder-kind:not(:empty) { display: block; } }
+
+/* A wall: previews fill each row from edge to edge, at one height per row. */
+#ziv-root[data-wall="true"] .ziv-card { border-radius: 2px; }
+#ziv-root[data-wall="true"] .ziv-preview { align-items: stretch; }
+#ziv-root[data-wall="true"] .ziv-preview img { width: 100%; height: 100%; max-width: none; max-height: none; object-fit: cover; border-radius: 2px; box-shadow: none; }
+#ziv-root[data-wall="true"] .ziv-placeholder { width: 100%; height: 100%; aspect-ratio: auto; border-radius: 2px; }
+/* Images touch: the ring of the selection is drawn inside. */
+#ziv-root[data-wall="true"] .ziv-preview > * { outline-offset: -3px; }
+#ziv-root[data-wall="true"] .ziv-card[aria-selected="true"], #ziv-root[data-wall="true"] .ziv-card[data-marquee="true"] { z-index: 1; }
+
+/* A closer look, over the grid. */
+#ziv-viewer { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; align-items: center; background: color-mix(in srgb, #101114 90%, transparent); color: #fff; outline: none; }
+#ziv-viewer[hidden] { display: none; }
+.ziv-viewer-stage { box-sizing: border-box; flex: 1; min-height: 0; width: 100%; display: flex; align-items: center; justify-content: center; padding: 20px 24px 8px; }
+.ziv-viewer-stage img { display: block; width: auto; height: auto; max-width: 100%; max-height: 100%; object-fit: contain; background: #fff; border-radius: 4px; box-shadow: 0 8px 40px #000a; }
+.ziv-viewer-stage img.ziv-viewer-pending { height: 100%; opacity: .85; }
+.ziv-viewer-text { box-sizing: border-box; max-width: 640px; max-height: 100%; overflow: auto; padding: 24px 28px; border-radius: 4px; background: #fffbe8; color: #222; font-size: 14px; line-height: 1.5; text-align: left; white-space: pre-line; overflow-wrap: anywhere; }
+.ziv-viewer-none { display: flex; flex-direction: column; gap: 6px; text-align: center; color: #d5d6da; font-size: 14px; }
+.ziv-viewer-bar { box-sizing: border-box; flex: none; width: 100%; padding: 6px 16px 12px; text-align: center; }
+.ziv-viewer-title { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ziv-viewer-meta { min-height: 15px; margin-top: 2px; font-size: 12px; color: #c9cace; }
+.ziv-viewer-hint { margin-top: 4px; font-size: 11px; color: #96989e; }
 
 .ziv-empty { padding: 64px 24px; text-align: center; color: var(--ziv-muted); }
 .ziv-help { padding: 5px 12px; text-align: center; font-size: 10px; color: var(--ziv-muted); border-top: 1px solid var(--fill-quinary, #ddd); }

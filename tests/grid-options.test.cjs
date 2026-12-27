@@ -209,7 +209,7 @@ test("the item menu offers the preview page for one selected PDF card only", () 
   const { controller, itemMenu, prefs } = fixture({ locale: "fr-FR", items });
   controller.listen = (el, type, listener) => el.addEventListener(type, listener);
   controller.buildMenus();
-  assert.deepEqual(itemMenu.children.map(child => child.localName), ["menuseparator", "menu"],
+  assert.deepEqual(itemMenu.children.map(child => child.localName), ["menuseparator", "menu", "menu"],
     "appended after Zotero's own entries, which it addresses by position");
   assert.equal(controller.pageMenu.getAttribute("label"), "Page d’aperçu");
   let selected = [7];

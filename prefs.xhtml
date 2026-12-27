@@ -1,0 +1,44 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<vbox id="ziv-prefs">
+  <groupbox>
+    <label><html:h2 data-ziv-text="prefDisplay"/></label>
+    <label data-ziv-text="underCard"/>
+    <hbox align="center" id="ziv-prefs-fields" style="gap: 14px;">
+      <checkbox data-ziv-field="creator" data-ziv-text="fieldCreator" native="true"/>
+      <checkbox data-ziv-field="year" data-ziv-text="fieldYear" native="true"/>
+      <checkbox data-ziv-field="publication" data-ziv-text="fieldPublication" native="true"/>
+      <checkbox data-ziv-field="tags" data-ziv-text="fieldTags" native="true"/>
+    </hbox>
+    <checkbox preference="extensions.zotero.libraryIconView.wall" data-ziv-text="wall" native="true"/>
+    <checkbox preference="extensions.zotero.libraryIconView.hideNoPreview" data-ziv-text="hideMissing" native="true"/>
+    <checkbox preference="extensions.zotero.libraryIconView.perCollection" data-ziv-text="prefPerCollection" native="true"/>
+  </groupbox>
+  <groupbox>
+    <label><html:h2 data-ziv-text="prefPreviews"/></label>
+    <checkbox preference="extensions.zotero.libraryIconView.snapshots" data-ziv-text="prefSnapshots" native="true"/>
+    <checkbox preference="extensions.zotero.libraryIconView.prepare" data-ziv-text="prefPrepare" native="true"/>
+    <checkbox id="ziv-prefs-online" preference="extensions.zotero.libraryIconView.onlineCovers" data-ziv-text="prefOnline" native="true"/>
+    <description data-ziv-text="prefOnlineHelp"/>
+  </groupbox>
+  <groupbox>
+    <label><html:h2 data-ziv-text="prefCache"/></label>
+    <hbox align="center">
+      <html:label for="ziv-prefs-limit" data-ziv-text="prefCacheLimit"/>
+      <html:input id="ziv-prefs-limit" type="number" min="100" max="20000" step="100" style="width: 7em; margin-inline-start: 6px;"
+        preference="extensions.zotero.libraryIconView.cacheLimit"/>
+    </hbox>
+    <hbox align="center">
+      <button id="ziv-prefs-empty" data-ziv-text="prefCacheEmpty" native="true"/>
+      <label id="ziv-prefs-usage" value="" style="margin-inline-start: 10px;"/>
+    </hbox>
+  </groupbox>
+  <groupbox>
+    <label><html:h2 data-ziv-text="prefKeyboard"/></label>
+    <checkbox preference="extensions.zotero.libraryIconView.viewer" data-ziv-text="prefViewer" native="true"/>
+    <checkbox preference="extensions.zotero.libraryIconView.quickLook" data-ziv-text="prefQuickLook" native="true"/>
+    <hbox align="center">
+      <html:label for="ziv-prefs-shortcut" id="ziv-prefs-shortcut-label"/>
+      <html:input id="ziv-prefs-shortcut" type="text" maxlength="1" style="width: 2.5em; margin-inline-start: 6px; text-align: center;"/>
+    </hbox>
+  </groupbox>
+</vbox>

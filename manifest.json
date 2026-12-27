@@ -1,12 +1,16 @@
 {
   "manifest_version": 2,
-  "name": "ZoteroThumbLibrary",
-  "version": "0.3.0",
-  "description": "Browse your Zotero library as a grid of PDF previews, EPUB covers, and images.",
+  "name": "ZotGrid",
+  "version": "0.4.0",
+  "description": "Browse your Zotero library as a grid of PDF previews, EPUB covers, images and saved web pages.",
+  "icons": {
+    "48": "icons/icon-48.png",
+    "96": "icons/icon-96.png"
+  },
   "applications": {
     "zotero": {
       "id": "library-icon-view@local.zotero.plugins",
-      "update_url": "https://updates.invalid/zotero-visual-plugins/library-icon-view.json",
+      "update_url": "https://github.com/theochass/ZotGrid/releases/latest/download/updates.json",
       "strict_min_version": "9.0",
       "strict_max_version": "10.0.*"
     }

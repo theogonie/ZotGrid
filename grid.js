@@ -29,8 +29,61 @@ var LibraryIconView = class {
     this.cacheLimit = LibraryGridModel.clampCacheLimit(Zotero.Prefs.get("libraryIconView.cacheLimit"));
     // PDF pages chosen as previews, by attachment: {"libraryID/key": page}.
     this.pages = LibraryGridModel.parsePages(Zotero.Prefs.get("libraryIconView.previewPages"));
+    // What is written under a card, besides its title.
+    this.fields = LibraryGridModel.parseFields(Zotero.Prefs.get("libraryIconView.captionFields"));
+    this.lines = LibraryGridModel.captionLineCount(this.fields);
+    // Without titles, the previews can fill each row from edge to edge.
+    this.wallPref = Zotero.Prefs.get("libraryIconView.wall") === true;
+    this.hideMissing = Zotero.Prefs.get("libraryIconView.hideNoPreview") === true;
+    // List or grid, remembered for each collection: {"C12": true}.
+    this.perCollection = Zotero.Prefs.get("libraryIconView.perCollection") !== false;
+    this.modes = LibraryGridModel.parseModes(Zotero.Prefs.get("libraryIconView.viewModes"));
+    // The file each item previews when it is not the one Zotero would open.
+    this.choices = LibraryGridModel.parseChoices(Zotero.Prefs.get("libraryIconView.previewFiles"));
+    // The shape of each preview, so the rows of a wall do not move as images arrive.
+    this.ratios = new Map();
+    this.ratiosVersion = 0;
+    this.itemsVersion = 0;
+    // Items found without a preview in this session, and what is known in advance.
+    this.missing = new Set();
+    this.previewable = new Map();
+    this.hidden = 0;
+    let webp = false;
+    try {
+      let canvas = this.doc.createElementNS("http://www.w3.org/1999/xhtml", "canvas");
+      canvas.width = canvas.height = 1;
+      webp = canvas.toDataURL("image/webp").startsWith("data:image/webp");
+    }
+    catch (_) {}
+    try {
+      // Book covers from Open Library, only when asked for in the settings.
+      this.covers = typeof LibraryCovers === "function" ? new LibraryCovers({ Zotero, window,
+        enabled: () => Zotero.Prefs.get("libraryIconView.onlineCovers") === true,
+        onCover: id => this.onCover(id) }) : null;
+      // Saved web pages, drawn with their scripts and the network switched off.
+      this.pageRenderer = typeof LibrarySnapshots === "function" ? new LibrarySnapshots({ Zotero, window }) : null;
+      this.snapshots = Zotero.Prefs.get("libraryIconView.snapshots") !== false ? this.pageRenderer : null;
+    }
+    catch (error) { Zotero.logError(error); }
+    this.onlineCovers = Zotero.Prefs.get("libraryIconView.onlineCovers") === true;
     this.engine = new LibraryThumbnails({ Zotero, window, rootURI, maxDiskEntries: this.cacheLimit,
-      pageOf: attachment => this.pages[this.pageKey(attachment)] });
+      pageOf: attachment => this.pages[this.pageKey(attachment)],
+      fileOf: item => this.chosenFile(item),
+      coverOf: (item, reason) => this.covers?.coverOf(item, reason) || null,
+      snapshots: this.snapshots || null,
+      // Previews are kept as WebP, in two sizes: the small one serves dense grids.
+      diskFormat: webp ? "webp" : "png", smallSize: 320,
+      idleTime: () => this.idleTime(),
+      onReady: (id, result) => this.noteRatio(id, result) });
+  }
+
+  // How long the person has left the keyboard and the mouse alone, in milliseconds.
+  idleTime() {
+    try {
+      return Components.classes["@mozilla.org/widget/useridleservice;1"]
+        .getService(Components.interfaces.nsIUserIdleService).idleTime;
+    }
+    catch (_) { return 0; }
   }
 
   t(key, ...values) {
@@ -49,6 +102,10 @@ var LibraryIconView = class {
     let el = this.doc.createXULElement(tag);
     for (let [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
     return el;
+  }
+
+  after(delay, callback) {
+    return typeof this.window.setTimeout === "function" ? this.window.setTimeout(callback, delay) : null;
   }
 
   listen(el, event, listener, options) {
@@ -93,7 +150,14 @@ var LibraryIconView = class {
     let cells = (origin, size, step) => [0, step].flatMap(x => [0, step].map(y =>
       ["rect", { x: origin + x, y: origin + y, width: size, height: size, rx: 1 }]));
     zoom.append(this.icon(cells(5, 4, 6), 14), slider, this.icon(cells(3, 6, 8)));
-    header.append(this.count, this.sortButton, this.captionButton, zoom);
+    // Everything else: what is written under a card, the wall, what to leave out.
+    this.optionsButton = this.el("button", { id: "ziv-options", type: "button", "aria-haspopup": "menu" });
+    this.optionsButton.append(this.icon([["path", { d: "M3 6h8M15 6h2M3 14h2M9 14h8" }],
+      ["circle", { cx: 13, cy: 6, r: 2 }], ["circle", { cx: 7, cy: 14, r: 2 }]]));
+    this.optionsButton.title = this.t("options");
+    this.optionsButton.setAttribute("aria-label", this.t("options"));
+    this.listen(this.optionsButton, "click", () => this.openOptionsMenu());
+    header.append(this.count, this.sortButton, this.captionButton, this.optionsButton, zoom);
     this.listen(slider, "input", () => this.setSize(Number(slider.value)));
     this.listen(slider, "change", () => this.persistSize());
     this.viewport = this.el("div", { id: "ziv-viewport", tabindex: "0", role: "listbox", "aria-label": this.t("itemsLabel"), "aria-multiselectable": "true" });
@@ -106,16 +170,30 @@ var LibraryIconView = class {
     // Not passive: a zoom gesture must cancel Gecko's own handling of the event.
     this.listen(this.viewport, "wheel", event => this.onWheel(event), { passive: false });
     this.listen(this.viewport, "keydown", event => this.keydown(event));
+    // A rectangle drawn from the empty space between cards selects what it touches.
+    this.listen(this.viewport, "pointerdown", event => this.onPointerDown(event));
+    this.listen(this.viewport, "pointermove", event => this.onPointerMove(event));
+    this.listen(this.viewport, "pointerup", event => this.onPointerUp(event));
+    this.listen(this.viewport, "pointercancel", () => this.endMarquee(false));
+    // List or grid from anywhere in the library, with one shortcut.
+    this.listen(this.window, "keydown", event => this.onWindowKey(event), true);
     this.listen(this.root, "dragover", event => this.onFileDragOver(event));
     this.listen(this.root, "drop", event => this.onFileDrop(event));
     this.listen(this.root, "dragleave", event => this.onFileDragLeave(event));
     this.resize = new this.window.ResizeObserver(() => this.scheduleRender({ preserveAnchor: true, animate: true }));
     this.resize.observe(this.viewport);
-    this.onRefresh = () => this.scheduleRefresh();
+    this.onRefresh = () => { this.syncMode(); this.scheduleRefresh(); };
     this.onSelect = () => this.syncSelection();
     this.bindView();
     this.observerID = Zotero.Notifier.registerObserver({ notify: (event, type, ids) => {
       if (type === "item") {
+        // What an item can preview may have changed: ask again.
+        this.previewable.clear();
+        for (let id of ids || []) {
+          this.missing.delete(Number(id));
+          let parent = event === "delete" ? null : Zotero.Items.get(id)?.parentItemID;
+          if (parent) this.missing.delete(parent);
+        }
         // Metadata and last-read changes do not change a PDF's first page.
         // File changes are detected by the renderer's source fingerprint.
         if (event === "delete") for (let id of ids || []) {
@@ -129,11 +207,203 @@ var LibraryIconView = class {
     // Refresh listeners cover filters; a lightweight fallback covers sort/expand and view replacement.
     this.interval = this.window.setInterval(() => {
       if (this.enabled && this.root.getClientRects().length) this.pollView();
+      else { this.bindView(); this.syncMode(); }
     }, 1200);
     this.cacheLimitObserver = Zotero.Prefs.registerObserver?.("libraryIconView.cacheLimit", () => this.applyCacheLimit());
+    // The settings pane writes preferences; the grid follows them at once.
+    this.prefObservers = ["captionFields", "wall", "hideNoPreview", "perCollection", "onlineCovers", "prepare",
+      "showTitles", "snapshots"]
+      .map(name => Zotero.Prefs.registerObserver?.("libraryIconView." + name, () => this.applyPrefs()));
+    this.loadRatios();
+    this.bindView();
+    this.syncMode();
     this.applyMode();
     this.applyCaptions();
     this.refresh();
+  }
+
+  // ---- Settings that can change while Zotero runs ----
+
+  applyPrefs() {
+    if (this.dead) return;
+    let fields = LibraryGridModel.parseFields(Zotero.Prefs.get("libraryIconView.captionFields"));
+    let wall = Zotero.Prefs.get("libraryIconView.wall") === true;
+    let captions = Zotero.Prefs.get("libraryIconView.showTitles") !== false;
+    let hide = Zotero.Prefs.get("libraryIconView.hideNoPreview") === true;
+    this.perCollection = Zotero.Prefs.get("libraryIconView.perCollection") !== false;
+    let reshape = fields.join() !== this.fields.join() || wall !== this.wallPref || captions !== this.captions;
+    if (reshape && this.layout && !this.pendingAnchor) this.pendingAnchor = this.captureAnchor();
+    this.fields = fields;
+    this.lines = LibraryGridModel.captionLineCount(fields);
+    this.wallPref = wall;
+    this.captions = captions;
+    let refilter = hide !== this.hideMissing;
+    this.hideMissing = hide;
+    // Saved pages and online covers change what an item can show: ask everything again.
+    let pages = Zotero.Prefs.get("libraryIconView.snapshots") !== false ? this.pageRenderer || null : null;
+    let online = Zotero.Prefs.get("libraryIconView.onlineCovers") === true;
+    if (pages !== this.snapshots || online !== !!this.onlineCovers) {
+      this.snapshots = pages;
+      this.onlineCovers = online;
+      this.engine.snapshots = pages;
+      this.engine.clear?.();
+      this.missing.clear();
+      this.previewEpoch++;
+      this.renderSignature = null;
+      refilter = true;
+    }
+    if (this.root) this.applyCaptions();
+    if (reshape) {
+      this.previewEpoch++;
+      this.renderSignature = null;
+      this.scheduleRender({ animate: true });
+    }
+    this.previewable.clear();
+    if (refilter) this.refresh(true);
+    else this.startPreparing();
+  }
+
+  setFields(fields) {
+    Zotero.Prefs.set("libraryIconView.captionFields", fields.join(","));
+    this.applyPrefs();
+  }
+
+  setWall(value) {
+    Zotero.Prefs.set("libraryIconView.wall", !!value);
+    // A wall has no room for titles.
+    if (value && this.captions) Zotero.Prefs.set("libraryIconView.showTitles", false);
+    this.applyPrefs();
+  }
+
+  setHideMissing(value) {
+    Zotero.Prefs.set("libraryIconView.hideNoPreview", !!value);
+    this.applyPrefs();
+  }
+
+  isWall() {
+    return !this.captions && this.wallPref;
+  }
+
+  // ---- The shape of each preview ----
+
+  ratiosPath() {
+    let folder = this.engine?._diskDirectory;
+    return folder && typeof PathUtils !== "undefined" ? PathUtils.join(folder, "shapes.json") : null;
+  }
+
+  async loadRatios() {
+    let path = this.ratiosPath();
+    if (!path || typeof IOUtils === "undefined") return;
+    try {
+      let stored = await IOUtils.readJSON(path);
+      if (this.dead || !stored || typeof stored !== "object") return;
+      for (let [id, ratio] of Object.entries(stored)) {
+        if (Number(id) > 0 && Number(ratio) > 0 && !this.ratios.has(Number(id))) this.ratios.set(Number(id), Number(ratio));
+      }
+      this.ratiosVersion++;
+      if (this.isWall()) this.scheduleRender({ preserveAnchor: true });
+    }
+    catch (_) { /* Nothing kept yet. */ }
+  }
+
+  saveRatios() {
+    this.window.clearTimeout(this.ratiosTimer);
+    this.ratiosTimer = null;
+    let path = this.ratiosPath();
+    if (!this.ratiosDirty || !path || typeof IOUtils === "undefined") return;
+    this.ratiosDirty = false;
+    // The most recent 50,000 shapes are plenty, and keep the file small.
+    let entries = [...this.ratios].slice(-50000);
+    IOUtils.makeDirectory(PathUtils.parent(path), { ignoreExisting: true, createAncestors: true })
+      .then(() => IOUtils.writeJSON(path, Object.fromEntries(entries), { tmpPath: path + ".tmp" }))
+      .catch(error => Zotero.debug("ZotGrid shapes: " + error.message));
+  }
+
+  noteRatio(id, result) {
+    let ratio = Number(result?.width) / Number(result?.height);
+    if (!(ratio > 0) || !Number.isFinite(ratio)) return;
+    ratio = Math.round(ratio * 1000) / 1000;
+    if (Math.abs((this.ratios.get(id) || 0) - ratio) < 0.011) return;
+    this.ratios.delete(id);
+    this.ratios.set(id, ratio);
+    this.ratiosVersion++;
+    this.ratiosDirty = true;
+    if (!this.ratiosTimer) this.ratiosTimer = this.after(5000, () => this.saveRatios());
+    // Several images arrive together: one new arrangement for all of them.
+    if (this.isWall() && !this.dead && !this.reflowTimer) {
+      this.reflowTimer = this.after(120, () => {
+        this.reflowTimer = null;
+        this.scheduleRender({ preserveAnchor: true });
+      });
+    }
+  }
+
+  // ---- Which size of preview the cards ask for ----
+
+  updateTier() {
+    if (typeof this.engine.setTier !== "function") return;
+    let scale = Number(this.window.devicePixelRatio) || 1;
+    let side = this.isWall() ? this.size * 1.25 : this.captions ? this.size + 19 : this.size;
+    // The small copy is 320 pixels at most: fine while no card shows more than that.
+    let tier = side * scale <= 352 ? "small" : "large";
+    if (tier === this.engine.tier) return;
+    this.engine.setTier(tier);
+    this.previewEpoch++;
+    this.renderSignature = null;
+    this.scheduleRender();
+  }
+
+  // ---- Previews made ahead, while nobody is at the keyboard ----
+
+  startPreparing() {
+    if (typeof this.engine.prepare !== "function") return;
+    if (this.dead || !this.enabled || Zotero.Prefs.get("libraryIconView.prepare") === false) {
+      this.engine.stopPreparing?.();
+      return;
+    }
+    // No more than the cache keeps, or the first ones made would be the first removed.
+    this.engine.prepare(this.items.slice(0, this.cacheLimit), progress => { this.prepared = progress; });
+  }
+
+  // ---- List or grid, for each collection ----
+
+  modeKey(view = this.view) {
+    return this.collectionRows(view).map(row => row.id).join("+");
+  }
+
+  // A collection seen before comes back in the view it was left in; a new one keeps the current view.
+  syncMode() {
+    if (this.dead || !this.perCollection || !this.root) return;
+    let key = this.modeKey();
+    if (!key || key === this.currentModeKey) return;
+    this.currentModeKey = key;
+    if (key in this.modes && this.modes[key] !== this.enabled) this.setEnabled(this.modes[key], false);
+  }
+
+  setEnabled(value, remember = true) {
+    value = !!value;
+    if (value === this.enabled) return;
+    this.enabled = value;
+    if (!value) {
+      this.endMarquee(false);
+      this.viewer?.close();
+      this.clearFileDrop();
+      this.engine.clearQueue();
+      if (this.renderFrame !== null) this.window.cancelAnimationFrame(this.renderFrame);
+      this.renderFrame = null;
+      this.pendingAnchor = null;
+    }
+    if (remember) {
+      Zotero.Prefs.set("libraryIconView.enabled", value);
+      let key = this.perCollection ? this.modeKey() : "";
+      if (key) {
+        this.currentModeKey = key;
+        this.modes = LibraryGridModel.withEntry(this.modes, key, value);
+        Zotero.Prefs.set("libraryIconView.viewModes", JSON.stringify(this.modes));
+      }
+    }
+    this.applyMode();
+    if (value) this.refresh(true);
   }
 
   // The preference can change while Zotero runs; a smaller limit prunes the cache.
@@ -153,11 +423,121 @@ var LibraryIconView = class {
     this.pageMenu = this.xul("menu", { id: "ziv-page-menu", label: this.t("pageMenu"), hidden: "true" });
     this.pagePopup = this.xul("menupopup");
     this.pageMenu.append(this.pagePopup);
-    this.itemMenu.append(this.pageSeparator, this.pageMenu);
+    // Which file an item previews, when it has several.
+    this.fileMenu = this.xul("menu", { id: "ziv-file-menu", label: this.t("fileMenu"), hidden: "true" });
+    this.filePopup = this.xul("menupopup");
+    this.fileMenu.append(this.filePopup);
+    this.itemMenu.append(this.pageSeparator, this.pageMenu, this.fileMenu);
     this.listen(this.itemMenu, "popupshowing", event => {
-      if (event.target === this.itemMenu) this.updatePageMenu();
+      if (event.target === this.itemMenu) { this.updatePageMenu(); this.updateFileMenu(); }
     });
     this.listen(this.pagePopup, "command", event => this.onPageCommand(event));
+    this.listen(this.filePopup, "command", event => this.onFileCommand(event));
+    this.optionsMenu = this.xul("menupopup", { id: "ziv-options-menu" });
+    this.itemMenu.parentNode.append(this.optionsMenu);
+    this.listen(this.optionsMenu, "command", event => this.onOptionsCommand(event));
+  }
+
+  // ---- The options button ----
+
+  openOptionsMenu() {
+    if (!this.optionsMenu) return;
+    let entry = (label, attrs = {}) => this.xul("menuitem", { label, ...attrs });
+    let check = (label, attrs, checked, disabled = false) => entry(label, { type: "checkbox", ...attrs,
+      ...(checked ? { checked: "true" } : {}), ...(disabled ? { disabled: "true" } : {}) });
+    this.optionsMenu.replaceChildren(
+      entry(this.t("underCard"), { disabled: "true" }),
+      ...LibraryGridModel.captionFields.map(field => check(this.t("field" + field[0].toUpperCase() + field.slice(1)),
+        { "data-ziv-field": field }, this.fields.includes(field), !this.captions)),
+      this.xul("menuseparator"),
+      check(this.t("wall"), { "data-ziv-option": "wall" }, this.isWall()),
+      check(this.t("hideMissing"), { "data-ziv-option": "hide" }, this.hideMissing),
+      this.xul("menuseparator"),
+      entry(this.t("settings"), { "data-ziv-option": "settings" }));
+    this.optionsMenu.openPopup(this.optionsButton, "after_end", 0, 2, false, false);
+  }
+
+  onOptionsCommand(event) {
+    let field = event.target.getAttribute?.("data-ziv-field");
+    let option = event.target.getAttribute?.("data-ziv-option");
+    if (field) this.setFields(LibraryGridModel.withField(this.fields, field, !this.fields.includes(field)));
+    else if (option === "wall") this.setWall(!this.isWall());
+    else if (option === "hide") this.setHideMissing(!this.hideMissing);
+    else if (option === "settings") this.openSettings();
+  }
+
+  openSettings() {
+    try { Zotero.Utilities.Internal.openPreferences(LibraryIconView.paneID || "zotero-prefpane-general"); }
+    catch (error) { Zotero.logError(error); }
+  }
+
+  // ---- The file an item previews, in Zotero's item menu ----
+
+  updateFileMenu() {
+    this.fileTarget = null;
+    if (!this.fileMenu) return;
+    let selected = this.enabled && !this.dead && this.root?.getClientRects().length
+      ? this.view?.getSelectedItems?.(true) || [] : [];
+    let item = selected.length === 1 ? Zotero.Items.get(selected[0]) : null;
+    let shown = !!item?.isRegularItem?.();
+    this.fileMenu.hidden = !shown;
+    if (shown) this.pageSeparator.hidden = false;
+    if (!shown) return;
+    let files = [];
+    try { files = (item.getAttachments?.() || []).map(id => Zotero.Items.get(id)).filter(file => this.supportsFile(file)); }
+    catch (_) {}
+    let chosen = this.chosenFile(item);
+    this.fileTarget = { item, files };
+    let radio = (label, value, checked) => this.xul("menuitem", { type: "radio", name: "ziv-file", label,
+      "data-ziv-file": value, ...(checked ? { checked: "true" } : {}) });
+    let editable = true;
+    try { editable = item.isEditable?.() !== false; } catch (_) {}
+    this.filePopup.replaceChildren(
+      radio(this.t("fileAutomatic"), "auto", !chosen),
+      ...files.map(file => radio(this.fileLabel(file), String(file.id), chosen?.id === file.id)),
+      this.xul("menuseparator"),
+      this.xul("menuitem", { label: this.t("fileAddCover"), "data-ziv-file": "add", ...(editable ? {} : { disabled: "true" }) }));
+  }
+
+  // Zotero names most files "PDF" or "Image": the file's own name tells them apart.
+  fileLabel(file) {
+    let title = String(file.getField?.("title") || "").trim(), name = String(file.attachmentFilename || "").trim();
+    return title && name && title !== name ? `${title} — ${name}` : title || name || this.t("untitled");
+  }
+
+  onFileCommand(event) {
+    let target = this.fileTarget, value = event.target.getAttribute?.("data-ziv-file");
+    if (!target || !value) return;
+    if (value === "add") this.addCoverImage(target.item);
+    else if (value === "auto") this.setPreviewFile(target.item, null);
+    else {
+      let file = target.files.find(candidate => String(candidate.id) === value);
+      if (file) this.setPreviewFile(target.item, file);
+    }
+  }
+
+  // An image of one's own as the cover of an item: it becomes one of its files.
+  async addCoverImage(item, path = null) {
+    try {
+      path ||= await this.pickImage();
+      if (!path || this.dead) return null;
+      let attachment = await Zotero.Attachments.importFromFile({ file: path, parentItemID: item.id,
+        title: this.t("coverTitle") });
+      if (attachment && !this.dead) this.setPreviewFile(item, attachment);
+      return attachment;
+    }
+    catch (error) {
+      Zotero.logError(error);
+      return null;
+    }
+  }
+
+  async pickImage() {
+    let { FilePicker } = ChromeUtils.importESModule("chrome://zotero/content/modules/filePicker.mjs");
+    let picker = new FilePicker();
+    picker.init(this.window, this.t("coverPick"), picker.modeOpen);
+    picker.appendFilters(picker.filterImages);
+    return await picker.show() === picker.returnOK ? picker.file : null;
   }
 
   // The sort belongs to Zotero's item list: it is read from there and changed there.
@@ -436,6 +816,7 @@ var LibraryIconView = class {
     if (!this.sizeDirty) return;
     this.sizeDirty = false;
     Zotero.Prefs.set("libraryIconView.size", this.size);
+    if (!this.dead) this.updateTier();
   }
 
   onWheel(event) {
@@ -471,11 +852,15 @@ var LibraryIconView = class {
     this.captions = value;
     Zotero.Prefs.set("libraryIconView.showTitles", value);
     this.applyCaptions();
+    this.renderSignature = null;
     this.scheduleRender({ animate: true });
   }
 
   applyCaptions() {
     this.root.setAttribute("data-captions", String(!!this.captions));
+    this.root.setAttribute("data-wall", String(this.isWall()));
+    this.root.style?.setProperty?.("--ziv-lines", String(this.lines));
+    this.updateTier();
     this.captionButton.setAttribute("aria-pressed", String(!!this.captions));
     let label = this.t(this.captions ? "hideTitles" : "showTitles");
     this.captionButton.setAttribute("aria-label", label);
@@ -483,17 +868,7 @@ var LibraryIconView = class {
   }
 
   toggle() {
-    this.enabled = !this.enabled;
-    if (!this.enabled) {
-      this.clearFileDrop();
-      this.engine.clearQueue();
-      if (this.renderFrame !== null) this.window.cancelAnimationFrame(this.renderFrame);
-      this.renderFrame = null;
-      this.pendingAnchor = null;
-    }
-    Zotero.Prefs.set("libraryIconView.enabled", this.enabled);
-    this.applyMode();
-    if (this.enabled) this.refresh(true);
+    this.setEnabled(!this.enabled);
   }
 
   applyMode() {
@@ -505,20 +880,26 @@ var LibraryIconView = class {
     this.button.setAttribute("aria-pressed", String(this.enabled));
     let label = this.t(this.enabled ? "listView" : "iconView");
     this.button.setAttribute("aria-label", label);
-    this.button.title = label;
+    let shortcut = this.shortcutLabel();
+    this.button.title = shortcut ? `${label} (${shortcut})` : label;
     let svg = this.icon(this.enabled ? [["path", { d: "M3 5h1M7 5h10M3 10h1M7 10h10M3 15h1M7 15h10" }]]
       : [[3, 3], [11, 3], [3, 11], [11, 11]].map(([x, y]) => ["rect", { x, y, width: 6, height: 6, rx: 1 }]));
     this.button.replaceChildren(svg);
   }
 
   refresh(force = false) {
-    if (this.dead || !this.enabled) return;
+    if (this.dead) return;
     this.bindView();
+    this.syncMode();
+    if (!this.enabled) return;
     this.updateSort();
     if (!this.view) return;
     let collection = this.contextKey();
     this.pollState = [this.view, this.view._rows, this.view._rowMap, this.view.rowCount, collection];
     let items = LibraryGridModel.topLevel(this.view.getSortedItems().filter(item => item instanceof Zotero.Item));
+    let all = items.length;
+    if (this.hideMissing) items = items.filter(item => this.hasPreview(item));
+    this.hidden = all - items.length;
     let key = collection + ":" + items.map(item => item.id).join(",");
     if (force || key !== this.key) {
       if (key !== this.key) this.engine.clearQueue();
@@ -531,11 +912,16 @@ var LibraryIconView = class {
       this.collection = collection;
       this.key = key;
       this.items = items;
+      this.itemsVersion++;
+      this.titles = null;
       // Retain keyed cards and their decoded images across item notifications.
       // Metadata and previews refresh in place rather than flashing placeholders.
       this.renderSignature = null;
-      this.count.textContent = this.t("count", items.length);
+      this.count.textContent = this.t("count", items.length)
+        + (this.hidden ? " · " + this.t("hiddenCount", this.hidden) : "");
+      if (this.viewer?.open && !items.some(item => item.id === this.viewer.item?.id)) this.viewer.close();
       this.render();
+      this.startPreparing();
     }
     this.syncSelection();
   }
@@ -549,7 +935,7 @@ var LibraryIconView = class {
     // anchor and cards until the visible viewport has real geometry again.
     if (!width || !height) return;
     let scrollTop = this.viewport.scrollTop;
-    let layout = LibraryGridModel.layout(this.items.length, width, this.size, scrollTop, height, this.captions);
+    let layout = this.computeLayout(width, scrollTop, height);
     // Measuring and animating several hundred small cards costs more than the
     // transition is worth; a dense grid reflows directly.
     let animate = this.animateNextRender && this.cards.size <= 160
@@ -565,9 +951,9 @@ var LibraryIconView = class {
     }
     if (this.canvas.style.height !== `${layout.height}px`) this.canvas.style.height = `${layout.height}px`;
     if (Math.abs(this.viewport.scrollTop - scrollTop) > 0.5) this.viewport.scrollTop = scrollTop;
-    layout = this.layout = LibraryGridModel.layout(this.items.length, width, this.size, scrollTop, height, this.captions);
+    layout = this.layout = this.computeLayout(width, scrollTop, height);
     let signature = [layout.start, layout.end, layout.columns, layout.cellWidth,
-      layout.rowHeight, layout.left, this.items.length, this.previewEpoch].join(":");
+      layout.rowHeight, layout.left, this.items.length, this.previewEpoch, layout.wall ? this.wallShape.key : ""].join(":");
     if (signature === this.renderSignature) return;
     this.renderSignature = signature;
     if (!this.items.length) {
@@ -583,9 +969,11 @@ var LibraryIconView = class {
     this.empty?.remove(); this.empty = null;
     let wanted = new Set(this.items.slice(layout.start, layout.end).map(item => item.id));
     let priorityItems = new Set();
+    let places = new Map();
     for (let i = layout.start; i < layout.end; i++) {
-      let top = layout.padding + Math.floor(i / layout.columns) * layout.rowHeight;
-      if (top + layout.rowHeight > scrollTop && top < scrollTop + height) priorityItems.add(this.items[i].id);
+      let place = LibraryGridModel.rect(layout, i);
+      places.set(i, place);
+      if (place.top + place.span > scrollTop && place.top < scrollTop + height) priorityItems.add(this.items[i].id);
     }
     this.engine.setVisibleItems(wanted, { priorityItems });
     for (let [id, card] of this.cards) {
@@ -605,14 +993,13 @@ var LibraryIconView = class {
       let retained = this.previewImages.get(item.id);
       if (retained) this.touchPreview(item.id, retained);
       if (!card._previewReady && !card._previewPending) previewRequests.push({ card, item, index: i });
-      let x = layout.left + (i % layout.columns) * (layout.cellWidth + layout.gap);
-      let y = layout.padding + Math.floor(i / layout.columns) * layout.rowHeight;
-      let geometry = `${x}:${y}:${layout.cellWidth}:${layout.rowHeight}`;
+      let place = places.get(i);
+      let geometry = `${place.x}:${place.y}:${place.width}:${place.height}`;
       if (card._geometry !== geometry) {
         card._motion?.cancel(); card._motion = null;
-        card.style.transform = `translate3d(${x}px, ${y}px, 0)`;
-        card.style.width = `${layout.cellWidth}px`;
-        card.style.height = `${layout.rowHeight - layout.gap}px`;
+        card.style.transform = `translate3d(${place.x}px, ${place.y}px, 0)`;
+        card.style.width = `${place.width}px`;
+        card.style.height = `${place.height}px`;
         card._geometry = geometry;
       }
       card.setAttribute("aria-posinset", i + 1);
@@ -620,9 +1007,9 @@ var LibraryIconView = class {
     }
     // Queue the pages the user can see before the two overscan rows above/below.
     let previewPriority = request => {
-      let top = layout.padding + Math.floor(request.index / layout.columns) * layout.rowHeight;
+      let place = places.get(request.index);
       if (priorityItems.has(request.item.id)) return 0;
-      return Math.min(Math.abs(top + layout.rowHeight - scrollTop), Math.abs(top - scrollTop - height)) + 1;
+      return Math.min(Math.abs(place.top + place.span - scrollTop), Math.abs(place.top - scrollTop - height)) + 1;
     };
     previewRequests.sort((a, b) => previewPriority(a) - previewPriority(b));
     for (let { card, item } of previewRequests) this.loadThumbnail(card, item);
@@ -648,6 +1035,95 @@ var LibraryIconView = class {
       }
     }
     this.syncSelection();
+    this.paintMarquee();
+  }
+
+  // The grid of equal cells, or the wall of rows as wide as the pane.
+  computeLayout(width, scrollTop, height) {
+    if (!this.isWall()) {
+      return LibraryGridModel.layout(this.items.length, width, this.size, scrollTop, height, this.captions, this.lines);
+    }
+    let key = [width, this.size, this.ratiosVersion, this.itemsVersion].join(":");
+    if (this.wallShape?.key !== key) {
+      this.wallShape = LibraryGridModel.wallRows(
+        this.items.map(item => LibraryGridModel.clampRatio(this.ratios.get(item.id))), width, this.size);
+      this.wallShape.key = key;
+    }
+    return LibraryGridModel.wall(this.wallShape, scrollTop, height);
+  }
+
+  // ---- Items without a preview ----
+
+  supportsFile(attachment) {
+    if (!attachment || attachment.deleted || attachment.isFileAttachment?.() === false) return false;
+    let mime = String(attachment.attachmentContentType || "").toLowerCase();
+    return mime === "application/pdf" || mime === "application/epub+zip" || mime.startsWith("image/")
+      || (!!this.snapshots && (mime === "text/html" || mime === "application/xhtml+xml"));
+  }
+
+  // Known without opening anything: a file of a kind that can be drawn, or a
+  // book whose cover may be found. A file that then fails is remembered in `missing`.
+  hasPreview(item) {
+    if (this.missing.has(item.id)) return false;
+    let known = this.previewable.get(item.id);
+    if (known !== undefined) return known;
+    let value = false;
+    try {
+      if (item.isAttachment?.()) value = this.supportsFile(item);
+      else if (item.isRegularItem?.()) {
+        value = this.supportsFile(this.chosenFile(item))
+          || (item.getAttachments?.() || []).some(id => this.supportsFile(Zotero.Items.get(id)))
+          || this.covers?.state(item) === "have" || this.covers?.state(item) === "pending";
+      }
+    }
+    catch (_) {}
+    this.previewable.set(item.id, value);
+    return value;
+  }
+
+  noteMissing(item, status) {
+    // A cover still being looked for is not a verdict.
+    if (!status?.reason || this.covers?.state(item) === "pending" || this.missing.has(item.id)) return;
+    this.missing.add(item.id);
+    if (this.hideMissing) this.scheduleRefresh(true);
+  }
+
+  // A cover arrived from Open Library, or will not: ask for the preview again.
+  onCover(id) {
+    if (this.dead) return;
+    this.missing.delete(id);
+    this.previewable.delete(id);
+    this.engine.invalidate?.(id);
+    this.invalidatePreview(id);
+    this.previewEpoch++;
+    this.renderSignature = null;
+    if (this.hideMissing) this.scheduleRefresh(true);
+    else this.scheduleRender();
+  }
+
+  // ---- The file an item previews ----
+
+  chosenFile(item) {
+    let key = this.pageKey(item), chosen = key && this.choices[key];
+    if (!chosen) return null;
+    try {
+      let attachment = Zotero.Items.getByLibraryAndKey(item.libraryID, chosen);
+      return attachment && !attachment.deleted && attachment.parentItemID === item.id ? attachment : null;
+    }
+    catch (_) { return null; }
+  }
+
+  setPreviewFile(item, attachment) {
+    let key = this.pageKey(item);
+    if (!key) return false;
+    this.choices = LibraryGridModel.withEntry(this.choices, key, attachment?.key || null);
+    Zotero.Prefs.set("libraryIconView.previewFiles", JSON.stringify(this.choices));
+    this.missing.delete(item.id);
+    this.previewable.delete(item.id);
+    this.engine.invalidate?.(item.id);
+    this.invalidatePreview(item.id);
+    this.refresh(true);
+    return true;
   }
 
   retireCard(card) {
@@ -679,8 +1155,10 @@ var LibraryIconView = class {
     preview.append(placeholder);
     let caption = this.el("span", { class: "ziv-caption" });
     card._title = this.el("span", { class: "ziv-title" });
-    card._meta = this.el("span", { class: "ziv-meta" });
-    caption.append(card._title, card._meta);
+    // Up to three lines under the title: author and year, publication, tags.
+    card._lines = [0, 1, 2].map(() => this.el("span", { class: "ziv-meta" }));
+    card._meta = card._lines[0];
+    caption.append(card._title, ...card._lines);
     card.append(preview, caption);
     card.addEventListener("click", event => this.select(item.id, event));
     card.addEventListener("dblclick", event => this.open(item, event));
@@ -703,17 +1181,43 @@ var LibraryIconView = class {
     let creator = item.getField?.("firstCreator") || "";
     let year = (item.getField?.("date") || "").match(/\d{4}/)?.[0] || "";
     let meta = [creator, year].filter(Boolean).join(" · ");
+    let fields = this.fields;
+    let lines = LibraryGridModel.captionLines(fields, { creator, year,
+      publication: fields.includes("publication") ? this.publicationOf(item) : "",
+      tags: fields.includes("tags") ? this.tagsOf(item) : [] });
     card.setAttribute("aria-label", title);
-    // The tooltip is the only caption when titles are hidden.
-    card._tooltip = meta ? `${title}\n${meta}` : title;
+    // The tooltip is the only caption when titles are hidden: it always names
+    // the author and the year, then whatever else is asked for under the card.
+    let extra = lines.slice(fields.includes("creator") || fields.includes("year") ? 1 : 0);
+    card._tooltip = [title, meta, ...extra].filter(Boolean).join("\n");
     card.title = card._missing ? `${card._tooltip}\n${card._missing}` : card._tooltip;
     card._title.textContent = title;
-    card._meta.textContent = meta;
+    card._lines.forEach((line, index) => {
+      line.textContent = lines[index] || "";
+      line.hidden = index >= lines.length;
+    });
     card._placeholderTitle.textContent = title;
     let note = item.isNote?.() ? this.noteBody(item) : null;
     card._placeholder.setAttribute("data-kind", note === null ? "file" : "note");
     card._placeholder.setAttribute("data-empty", String(note === ""));
     card._placeholderNote.textContent = note === null ? "" : note || this.t("reasonEmptyNote");
+  }
+
+  // The journal, the book a chapter belongs to, or failing that the publisher.
+  publicationOf(item) {
+    for (let field of ["publicationTitle", "publisher"]) {
+      try {
+        let value = item.getField?.(field, false, true);
+        if (value) return String(value);
+      }
+      catch (_) {}
+    }
+    return "";
+  }
+
+  tagsOf(item) {
+    try { return (item.getTags?.() || []).map(tag => tag.tag).filter(Boolean); }
+    catch (_) { return []; }
   }
 
   noteBody(item) {
@@ -769,6 +1273,7 @@ var LibraryIconView = class {
       if (this.dead || token !== card._previewToken || !card.isConnected) return;
       if (result?.src) {
         this.syncPage(this.engine.status?.(item.id));
+        this.noteRatio(item.id, result);
         if (card._missing) {
           card._missing = "";
           card.title = card._tooltip;
@@ -780,15 +1285,25 @@ var LibraryIconView = class {
           card._preview.replaceChildren(img);
         }
         else this.rememberPreview(item.id, oldImage, result);
+        card._retried = false;
       }
       else {
         this.forgetPreview(item.id);
         this.describeMissing(card, item, this.engine.status?.(item.id));
         card._preview.replaceChildren(card._placeholder);
+        this.noteMissing(item, this.engine.status?.(item.id));
       }
       card._previewReady = true;
-    }).catch(error => {
+    }).catch(async error => {
       if (this.dead || token !== card._previewToken) return;
+      // A cache file that no longer decodes is thrown away and drawn again, once.
+      if (!card._retried && typeof this.engine.discard === "function") {
+        card._retried = true;
+        this.forgetPreview(item.id);
+        try { await this.engine.discard(item.id); } catch (_) {}
+        if (!this.dead && token === card._previewToken && card.isConnected) this.loadThumbnail(card, item);
+        return;
+      }
       if (!card._preview.querySelector("img")) {
         card._placeholder.lastChild.textContent = this.t("unavailable");
         card._preview.replaceChildren(card._placeholder);
@@ -911,7 +1426,8 @@ var LibraryIconView = class {
     else this.view.selection.clearSelection();
     if (this.dead) return;
     this.syncSelection();
-    this.cards.get(id)?.focus({ preventScroll: true });
+    // The closer look keeps the keyboard while it is open.
+    if (!this.viewer?.open) this.cards.get(id)?.focus({ preventScroll: true });
   }
 
   syncSelection() {
@@ -1089,6 +1605,8 @@ var LibraryIconView = class {
     // Send it the same shortcut without moving focus or changing selection.
     let space = (event.code === "Space" || event.key === " ") && !event.ctrlKey && !event.metaKey;
     let commandY = event.key.toLowerCase() === "y" && event.metaKey && !event.ctrlKey && !event.altKey;
+    // The space bar opens the grid's own closer look, unless the settings leave it to Quick Look.
+    if (!commandY && this.viewerAvailable() && Zotero.Prefs.get("libraryIconView.quickLook") !== true) return false;
     if ((!space && !commandY && event.key !== "Escape") || !this.tree
       || !this.doc.getElementById("quicklook-menu-item")) return false;
     if (event.repeat && event.key !== "Escape") {
@@ -1168,6 +1686,7 @@ var LibraryIconView = class {
   }
 
   keydown(event) {
+    if (this.viewer?.open) return this.viewer.keydown(event);
     if (this.forwardDeleteShortcut(event)) return;
     if (this.forwardPreviewShortcut(event)) return;
     if (this.forwardTagShortcut(event)) return;
@@ -1181,34 +1700,200 @@ var LibraryIconView = class {
       this.view.selectItems(ids, true, true); return;
     }
     switch (event.key) {
-      case "ArrowRight": next = index < 0 ? 0 : next + 1; break;
-      case "ArrowLeft": next--; break;
-      case "ArrowDown": next = index < 0 ? 0 : next + this.layout.columns; break;
-      case "ArrowUp": next -= this.layout.columns; break;
-      case "Home": next = 0; break;
-      case "End": next = ids.length - 1; break;
+      case "ArrowRight": case "ArrowLeft": case "ArrowDown": case "ArrowUp":
+      case "Home": case "End": case "PageDown": case "PageUp":
+        next = LibraryGridModel.move(this.layout, index, event.key, ids.length, this.viewport.clientHeight); break;
       case "Enter":
         this.open(this.items[current], event); break;
-      case " ": this.select(ids[current], event); break;
-      default: return;
+      case " ":
+        if (!this.openViewer(this.items[current])) this.select(ids[current], event);
+        break;
+      default:
+        this.typeTo(event, current);
+        return;
     }
     event.preventDefault(); event.stopPropagation();
     if (["Enter", " "].includes(event.key)) return;
-    next = Math.max(0, Math.min(ids.length - 1, next));
-    let top = this.layout.padding + Math.floor(next / this.layout.columns) * this.layout.rowHeight;
-    if (top < this.viewport.scrollTop) this.viewport.scrollTop = top;
-    else if (top + this.layout.rowHeight > this.viewport.scrollTop + this.viewport.clientHeight)
-      this.viewport.scrollTop = top + this.layout.rowHeight - this.viewport.clientHeight;
+    this.goTo(next, event);
+  }
+
+  // Bring a card into view and select it.
+  goTo(index, event = {}) {
+    index = Math.max(0, Math.min(this.items.length - 1, index));
+    let place = LibraryGridModel.rect(this.layout, index);
+    if (place.top < this.viewport.scrollTop) this.viewport.scrollTop = place.top;
+    else if (place.top + place.span > this.viewport.scrollTop + this.viewport.clientHeight)
+      this.viewport.scrollTop = place.top + place.span - this.viewport.clientHeight;
     this.render();
-    this.select(ids[next], event);
+    return this.select(this.items[index].id, event);
+  }
+
+  // Typing the start of a title goes to it, as in a list of files.
+  typeTo(event, current) {
+    if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing
+      || typeof event.key !== "string" || Array.from(event.key).length !== 1 || event.key === " ") return false;
+    let now = Date.now();
+    this.typed = (now - (this.typedAt || 0) < 1000 ? this.typed || "" : "") + event.key;
+    this.typedAt = now;
+    this.titles ||= this.items.map(item => item.getDisplayTitle?.() || item.getField?.("title") || "");
+    let index = LibraryGridModel.typeAhead(this.titles, this.typed, current);
+    event.preventDefault(); event.stopPropagation();
+    if (index >= 0) this.goTo(index);
+    return true;
+  }
+
+  // The shortcut as the keyboard shows it, or nothing when there is none.
+  shortcutLabel() {
+    let key = String(Zotero.Prefs.get("libraryIconView.shortcutKey") || "").trim().toUpperCase();
+    return !key ? "" : Zotero.isMac ? "⇧⌘" + key : "Ctrl+Shift+" + key;
+  }
+
+  // List or grid with one shortcut, from anywhere in the library tab.
+  onWindowKey(event) {
+    if (this.dead || event.repeat || event.altKey || !event.shiftKey
+      || (Zotero.isMac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey)) return;
+    let key = String(Zotero.Prefs.get("libraryIconView.shortcutKey") || "").trim().toUpperCase();
+    if (!key || String(event.key).toUpperCase() !== key) return;
+    let tabs = this.window.Zotero_Tabs;
+    if (tabs && tabs.selectedID !== "zotero-pane") return;
+    event.preventDefault(); event.stopPropagation();
+    this.toggle();
+    if (this.enabled) this.viewport.focus({ preventScroll: true });
+  }
+
+  // ---- A closer look at one item ----
+
+  viewerAvailable() {
+    return typeof LibraryViewer === "function" && Zotero.Prefs.get("libraryIconView.viewer") !== false;
+  }
+
+  openViewer(item) {
+    if (!item || !this.viewerAvailable()) return false;
+    this.viewer ||= new LibraryViewer(this);
+    this.viewer.show(item);
+    return true;
+  }
+
+  // ---- Selecting with a rectangle ----
+
+  onPointerDown(event) {
+    if (event.button !== 0 || this.dead || !this.enabled || this.marquee) return;
+    if (event.target !== this.viewport && event.target !== this.canvas && event.target !== this.empty) return;
+    let bounds = this.viewport.getBoundingClientRect();
+    // The scrollbar belongs to the viewport too.
+    if (event.clientX - bounds.left >= this.viewport.clientWidth) return;
+    let x = event.clientX - bounds.left, y = event.clientY - bounds.top + this.viewport.scrollTop;
+    let keep = event.metaKey || event.ctrlKey || event.shiftKey;
+    this.marquee = { pointer: event.pointerId, x, y, endX: x, endY: y, clientY: event.clientY - bounds.top,
+      moved: false, toggle: event.metaKey || event.ctrlKey, keep,
+      base: keep ? this.view?.getSelectedItems?.(true) || [] : [], ids: new Set() };
+    try { this.viewport.setPointerCapture?.(event.pointerId); } catch (_) {}
+    this.viewport.focus?.({ preventScroll: true });
+  }
+
+  onPointerMove(event) {
+    let marquee = this.marquee;
+    if (!marquee || event.pointerId !== marquee.pointer) return;
+    let bounds = this.viewport.getBoundingClientRect();
+    marquee.clientX = Math.max(0, Math.min(this.viewport.clientWidth, event.clientX - bounds.left));
+    marquee.clientY = event.clientY - bounds.top;
+    marquee.endX = marquee.clientX;
+    marquee.endY = marquee.clientY + this.viewport.scrollTop;
+    if (!marquee.moved && Math.abs(marquee.endX - marquee.x) + Math.abs(marquee.endY - marquee.y) < 5) return;
+    marquee.moved = true;
+    this.updateMarquee();
+    // Near the top or the bottom, the grid scrolls under the pointer.
+    let edge = marquee.clientY < 24 ? marquee.clientY - 24
+      : marquee.clientY > this.viewport.clientHeight - 24 ? marquee.clientY - this.viewport.clientHeight + 24 : 0;
+    marquee.speed = Math.max(-40, Math.min(40, edge));
+    if (marquee.speed && !marquee.timer && typeof this.window.setInterval === "function") {
+      marquee.timer = this.window.setInterval(() => {
+        if (this.marquee !== marquee || !marquee.speed) return;
+        this.viewport.scrollTop += marquee.speed;
+        marquee.endY = marquee.clientY + this.viewport.scrollTop;
+        this.updateMarquee();
+      }, 30);
+    }
+  }
+
+  updateMarquee() {
+    let marquee = this.marquee;
+    if (!marquee || !this.layout) return;
+    if (!marquee.box) {
+      marquee.box = this.el("div", { class: "ziv-marquee", "aria-hidden": "true" });
+      this.canvas.append(marquee.box);
+    }
+    let left = Math.min(marquee.x, marquee.endX), top = Math.min(marquee.y, marquee.endY);
+    marquee.box.style.cssText = `left:${left}px;top:${top}px;width:${Math.abs(marquee.endX - marquee.x)}px;`
+      + `height:${Math.abs(marquee.endY - marquee.y)}px;`;
+    marquee.ids = new Set(LibraryGridModel.within(this.layout,
+      { left: marquee.x, top: marquee.y, right: marquee.endX, bottom: marquee.endY }, this.items.length)
+      .map(index => this.items[index].id));
+    this.paintMarquee();
+  }
+
+  // Cards the rectangle touches are marked while it is drawn.
+  paintMarquee() {
+    let ids = this.marquee?.moved ? this.marquee.ids : null;
+    if (!ids && !this.marqueePainted) return;
+    this.marqueePainted = !!ids;
+    for (let [id, card] of this.cards) {
+      if (ids?.has(id)) card.setAttribute("data-marquee", "true");
+      else if (card.getAttribute("data-marquee")) card.removeAttribute("data-marquee");
+    }
+  }
+
+  onPointerUp(event) {
+    let marquee = this.marquee;
+    if (!marquee || event.pointerId !== marquee.pointer) return;
+    this.endMarquee(true);
+  }
+
+  // Released: the cards touched become the selection. Without a movement, a
+  // click on the empty space clears it.
+  endMarquee(commit) {
+    let marquee = this.marquee;
+    if (!marquee) return;
+    this.marquee = null;
+    if (marquee.timer) this.window.clearInterval(marquee.timer);
+    try { this.viewport.releasePointerCapture?.(marquee.pointer); } catch (_) {}
+    marquee.box?.remove();
+    this.paintMarquee();
+    if (!commit || this.dead || !this.view) return;
+    let ids = marquee.moved ? [...marquee.ids] : [];
+    if (marquee.keep) {
+      let chosen = new Set(marquee.base);
+      for (let id of ids) {
+        if (marquee.toggle && chosen.has(id)) chosen.delete(id);
+        else chosen.add(id);
+      }
+      // Keep the order of the grid.
+      ids = this.items.map(item => item.id).filter(id => chosen.has(id));
+      if (!marquee.moved) return;
+    }
+    if (ids.length) {
+      this.anchor = this.focusID = ids[0];
+      Promise.resolve(this.view.selectItems(ids, true, true)).then(() => { if (!this.dead) this.syncSelection(); })
+        .catch(error => Zotero.logError(error));
+    }
+    else {
+      this.view.selection?.clearSelection?.();
+      this.syncSelection();
+    }
   }
 
   destroy() {
     if (this.dead) return;
     this.endDrag();
     this.clearFileDrop();
+    this.endMarquee(false);
+    try { this.viewer?.destroy(); } catch (_) {}
     this.dead = true;
     this.persistSize();
+    this.saveRatios();
+    this.window.clearTimeout(this.reflowTimer);
+    for (let observer of this.prefObservers || []) if (observer) Zotero.Prefs.unregisterObserver(observer);
+    try { this.covers?.destroy(); } catch (_) {}
     if (this.renderFrame !== null) this.window.cancelAnimationFrame(this.renderFrame);
     this.renderFrame = null;
     this.window.clearInterval(this.interval);
@@ -1222,6 +1907,7 @@ var LibraryIconView = class {
     this.engine.destroy();
     this.root?.remove(); this.style?.remove(); this.button?.remove();
     this.sortMenu?.remove(); this.pageSeparator?.remove(); this.pageMenu?.remove();
+    this.fileMenu?.remove(); this.optionsMenu?.remove();
     if (this.tree) {
       this.tree.style.visibility = this.originalVisibility;
       if (this.originalAria === null) this.tree.removeAttribute("aria-hidden");

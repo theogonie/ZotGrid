@@ -84,6 +84,64 @@ function canvasFor(width, height) {
   return canvas;
 }
 
+// One canvas as a data URL. The encoding is done off the main thread (toBlob):
+// toDataURL holds that thread for some twenty milliseconds per WebP preview, and
+// every other preview being made waits behind it. An encoder that lacks the
+// type answers with PNG.
+function dataURL(canvas, type, quality) {
+  if (typeof canvas.toBlob !== "function" || typeof FileReader !== "function") {
+    return Promise.resolve(quality === undefined ? canvas.toDataURL(type) : canvas.toDataURL(type, quality));
+  }
+  return new Promise((resolve, reject) => {
+    const read = blob => {
+      if (!blob) return reject(new Error("The preview could not be encoded"));
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error("The preview could not be encoded"));
+      reader.readAsDataURL(blob);
+    };
+    // The pixels are copied when toBlob is called: the canvas may be reused at once.
+    if (quality === undefined) canvas.toBlob(read, type);
+    else canvas.toBlob(read, type, quality);
+  });
+}
+
+// The image a drawn canvas is kept as: its data URL in the requested type (WebP
+// when the engine asks for it), and, when a small size is asked for, a second,
+// reduced copy for dense grids. The two are encoded at the same time.
+async function encoded(canvas, { type = "image/png", quality, smallSize = 0 } = {}) {
+  const width = canvas.width, height = canvas.height;
+  const full = dataURL(canvas, type, quality);
+  const longest = Math.max(width, height);
+  let small = null;
+  const made = [];
+  try {
+    if (smallSize > 0 && longest > smallSize) {
+      // Halve until the last step is less than a halving: a single large reduction
+      // drops detail that text pages need.
+      let current = canvas;
+      for (;;) {
+        const side = Math.max(current.width, current.height);
+        const scale = side / 2 > smallSize ? 0.5 : smallSize / side;
+        const next = canvasFor(Math.max(1, Math.round(current.width * scale)), Math.max(1, Math.round(current.height * scale)));
+        made.push(next);
+        const context = next.getContext("2d", { alpha: false });
+        context.imageSmoothingEnabled = true;
+        context.imageSmoothingQuality = "high";
+        context.drawImage(current, 0, 0, next.width, next.height);
+        current = next;
+        if (scale !== 0.5) break;
+      }
+      small = { src: dataURL(current, type, quality), width: current.width, height: current.height };
+      small.src.catch(() => {});
+    }
+    const result = { src: await full, width, height };
+    if (small) result.small = { ...small, src: await small.src };
+    return result;
+  }
+  finally { for (const each of made) each.width = each.height = 0; }
+}
+
 const PDF_RANGE_CHUNK_SIZE = 64 * 1024;
 const PDF_SMALL_FILE_LIMIT = 512 * 1024;
 const supportsLocalPDFRange = typeof IOUtils !== "undefined"
@@ -120,7 +178,7 @@ async function localPDFSource(path, size, onError) {
   return { range, rangeChunkSize: PDF_RANGE_CHUNK_SIZE, disableStream: true, disableAutoFetch: true };
 }
 
-async function renderPDF({ bytes, path, size, page }, maxWidth, maxHeight) {
+async function renderPDF({ bytes, path, size, page }, maxWidth, maxHeight, output) {
   let canvas;
   let task;
   let rejectRead;
@@ -171,8 +229,7 @@ async function renderPDF({ bytes, path, size, page }, maxWidth, maxHeight) {
         annotationMode: pdfjsLib.AnnotationMode.DISABLE
       });
       await activeRenderTask.promise;
-      return { src: canvas.toDataURL("image/png"), width: canvas.width, height: canvas.height,
-        page: number, pages };
+      return { ...(await encoded(canvas, output)), page: number, pages };
     })()]);
   }
   catch (error) {
@@ -199,7 +256,7 @@ async function renderPDF({ bytes, path, size, page }, maxWidth, maxHeight) {
   }
 }
 
-async function renderImage(bytes, mime, maxWidth, maxHeight) {
+async function renderImage(bytes, mime, maxWidth, maxHeight, output) {
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
   let canvas;
   try {
@@ -215,7 +272,7 @@ async function renderImage(bytes, mime, maxWidth, maxHeight) {
     ctx.fillStyle = "white";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-    return { src: canvas.toDataURL("image/png"), width: canvas.width, height: canvas.height };
+    return await encoded(canvas, output);
   }
   finally {
     URL.revokeObjectURL(url);
@@ -225,11 +282,14 @@ async function renderImage(bytes, mime, maxWidth, maxHeight) {
 
 window.LibraryThumbnailRenderer = {
   supportsLocalPDFRange,
-  // Resolves to {src, width, height} (plus page and pages for a PDF), to
+  // Resolves to {src, width, height} (plus page and pages for a PDF, and small:
+  // {src, width, height} when smallSize is given and the image is larger), to
   // {failure: "encrypted" | "damaged"} for a file that cannot be drawn, or to null.
-  async render({ bytes, path, size, mime, page = 1, maxWidth = 360, maxHeight = 480 }) {
-    if (mime === "application/pdf") return renderPDF({ bytes, path, size, page }, maxWidth, maxHeight);
-    if (mime.startsWith("image/")) return renderImage(bytes, mime, maxWidth, maxHeight);
+  // type and quality choose the encoding of src: PNG unless asked otherwise.
+  async render({ bytes, path, size, mime, page = 1, maxWidth = 360, maxHeight = 480, type, quality, smallSize }) {
+    const output = { type: type || "image/png", quality, smallSize: Number(smallSize) || 0 };
+    if (mime === "application/pdf") return renderPDF({ bytes, path, size, page }, maxWidth, maxHeight, output);
+    if (mime.startsWith("image/")) return renderImage(bytes, mime, maxWidth, maxHeight, output);
     return null;
   },
   cancel: cancelRendering

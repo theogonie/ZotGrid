@@ -8,11 +8,20 @@ var LibraryThumbnails = class LibraryThumbnails {
    * {src, width, height, attachmentID}, or null for an unavailable preview;
    * status(item.id) then says which file was tried and why it has no preview.
    * pageOf(attachment) may name the PDF page to show instead of the first one.
+   * fileOf(item) may name the attachment to preview instead of the best one.
+   * coverOf(item) may resolve to {path, mime} of a cover image for an item that
+   * has no preview of its own; snapshots.render() draws a saved web page.
+   * diskFormat is the image type of the cache files, "webp" or "png"; with
+   * smallSize, each preview is also kept in a reduced copy that `tier = "small"`
+   * selects for dense grids.
    * No attachment, annotation, database, or file is modified by this renderer.
    */
   constructor({ Zotero, window, rendererURL, maxEntries = 160, maxCacheBytes = 12 * 1024 * 1024,
     diskCache = true, maxDiskEntries = 2000, maxDiskBytes = Infinity, maxConcurrentRenders = 3,
-    previewSize = 800, maxQueuedJobs = 4096, pageOf = null }) {
+    previewSize = 800, maxQueuedJobs = 4096, pageOf = null, fileOf = null, coverOf = null,
+    snapshots = null, diskFormat = "png", quality = 0.82, smallSize = 0, idleTime = null,
+    prepareIdle = 2000, onReady = null }) {
+    this.onReady = typeof onReady === "function" ? onReady : null;
     this.Zotero = Zotero;
     this.window = window;
     this.rendererURL = rendererURL || "chrome://library-icon-view/content/thumbnail-renderer.html";
@@ -34,6 +43,18 @@ var LibraryThumbnails = class LibraryThumbnails {
     this._status = new Map();
     this._pageCounts = new Map();
     this.pageOf = typeof pageOf === "function" ? pageOf : null;
+    this.fileOf = typeof fileOf === "function" ? fileOf : null;
+    this.coverOf = typeof coverOf === "function" ? coverOf : null;
+    this.snapshots = snapshots && typeof snapshots.render === "function" ? snapshots : null;
+    // The two sizes of one preview share its files' name; "small" serves dense grids.
+    this.diskFormat = diskFormat === "webp" ? "webp" : "png";
+    this.quality = quality;
+    this.smallSize = Number(smallSize) > 0 && Number(smallSize) < previewSize ? Math.floor(smallSize) : 0;
+    this.tier = "large";
+    // Milliseconds since the person last used the keyboard or the mouse.
+    this.idleTime = typeof idleTime === "function" ? idleTime : () => Infinity;
+    this.prepareIdle = prepareIdle;
+    this._prepare = null;
     this._diskQueue = [];
     this._diskRunning = 0;
     this._queue = [];
@@ -51,7 +72,9 @@ var LibraryThumbnails = class LibraryThumbnails {
     this._epubCover = typeof LibraryEPUBCover === "undefined" ? null
       : new LibraryEPUBCover({ Zotero, window });
     this._diskDirectory = diskCache && Zotero.Profile?.dir && Zotero.Utilities?.Internal?.md5
-      ? Zotero.Profile.dir + "/cache/zoteroThumbLibrary/v1" : null;
+      ? Zotero.Profile.dir + "/cache/zoteroThumbLibrary/v2" : null;
+    // Earlier versions kept lossless PNG files there: removed once, in the background.
+    this._legacyDirectory = this._diskDirectory ? Zotero.Profile.dir + "/cache/zoteroThumbLibrary/v1" : null;
     this.maxDiskEntries = maxDiskEntries;
     this.maxDiskBytes = maxDiskBytes;
     this._diskReady = null;
@@ -61,6 +84,16 @@ var LibraryThumbnails = class LibraryThumbnails {
     this._diskNonce = Date.now().toString(36) + Math.random().toString(36).slice(2);
     // An 800 px photograph can exceed 2 MiB as a lossless PNG.
     this._maxPNGBytes = 6 * 1024 * 1024;
+  }
+
+  // The preview of the same file in the size in use: the reduced copy has its own key.
+  _tierKey(key) {
+    return this.smallSize && this.tier === "small" ? key + "|s" : key;
+  }
+
+  /** "small" for dense grids, "large" otherwise. Previews already shown keep their image. */
+  setTier(tier) {
+    this.tier = tier === "small" && this.smallSize ? "small" : "large";
   }
 
   /** A display hint for scroll-back; get() still validates the source file. */
@@ -95,11 +128,79 @@ var LibraryThumbnails = class LibraryThumbnails {
     return Number.isFinite(page) && page > 1 ? page : 1;
   }
 
-  async get(item, { visibleOnly = false } = {}) {
+  // The file to preview for this item: {attachment, mime, path, stat, page, info},
+  // or {reason, attachment} when there is none.
+  // The file Zotero itself would open for an item: a PDF first, then the file whose
+  // address is the item's own, then the oldest (the order of Zotero's
+  // getBestAttachments). It is read from what Zotero holds in memory, and Zotero's
+  // database is never asked: a question put to it while a file is being saved makes
+  // Zotero load a half-saved copy of that file, which its own item pane then fails
+  // to show.
+  async _bestAttachment(item) {
+    // Not an item of Zotero's own (a test double): there is nothing in memory to read.
+    if (typeof item.getAttachments !== "function" || !this.Zotero.Items?.get) return item.getBestAttachment();
+    let ids = null;
+    try { ids = item.getAttachments(); }
+    catch (_) {
+      // Zotero is reading the list of this item's files again, as it does while one of
+      // them is saved. Wait for the save; if the list is still out of reach the item
+      // has no file for now, and it is looked at again when Zotero announces the file.
+      try { await this.Zotero.DB?.waitForTransaction?.(); } catch (_) {}
+      try { ids = item.getAttachments(); } catch (_) { return false; }
+    }
+    let address = "";
+    try { address = item.getField("url") || ""; } catch (_) {}
+    const linked = this.Zotero.Attachments?.LINK_MODE_LINKED_URL;
+    const files = [];
+    for (const id of ids || []) {
+      try {
+        const file = this.Zotero.Items.get(id);
+        // Not there yet, or not wholly: it is announced once saved, and looked for again.
+        if (!file || file.deleted || (linked !== undefined && file.attachmentLinkMode === linked)) continue;
+        const type = file.attachmentContentType, own = file.getField("url");
+        files.push({ file, id, type: type === "application/pdf" ? 2 : type ? 1 : 0,
+          address: own ? (own === address ? 2 : 1) : 0, added: String(file.dateAdded || "") });
+      }
+      catch (_) {}
+    }
+    files.sort((a, b) => b.type - a.type || b.address - a.address
+      || (a.added < b.added ? -1 : a.added > b.added ? 1 : a.id - b.id));
+    return files[0]?.file || false;
+  }
+
+  async _locate(item, eligible) {
+    let attachment = null;
+    const none = reason => ({ reason, attachment });
+    if (!item.isAttachment?.()) {
+      if (!item.isRegularItem?.()) return none("notFile");
+      // fileOf() answers at once, so the best attachment is asked for without a delay.
+      let chosen = null;
+      try { chosen = this.fileOf?.(item) || null; } catch (_) {}
+      item = chosen || await this._bestAttachment(item);
+    }
+    if (!item || !eligible()) return none("noAttachment");
+    attachment = item;
+    const mime = item.attachmentContentType || "";
+    if (item.isFileAttachment?.() === false) return none("link");
+    const page = /^(?:text\/html|application\/xhtml\+xml)$/.test(mime);
+    if (mime !== "application/pdf" && mime !== "application/epub+zip" && !mime.startsWith("image/")
+      && !(page && this.snapshots)) return none("unsupported");
+    const path = await item.getFilePathAsync();
+    if (!path || !eligible()) return none("missing");
+    const stat = await IOUtils.stat(path);
+    if (!eligible()) return none(null);
+    // Avoid reading arbitrarily large attachments into memory just for a preview.
+    if (!stat.size) return none("empty");
+    if (stat.size > (page ? 64 : 256) * 1024 * 1024) return none("tooLarge");
+    return { attachment, mime, path, stat };
+  }
+
+  async get(item, { visibleOnly = false, background = false } = {}) {
     if (this._destroyed || !item) return null;
     const generation = this._generation;
     // A parent library card and the attachment it previews have different IDs.
     const requestedItemID = item.id;
+    const requested = item;
     const eligible = () => this._eligible(generation, requestedItemID, visibleOnly);
     if (!eligible()) return null;
     let attachment = null;
@@ -112,33 +213,38 @@ var LibraryThumbnails = class LibraryThumbnails {
       return null;
     };
     try {
-      if (!item.isAttachment?.()) {
-        if (!item.isRegularItem?.()) return without("notFile");
-        item = await item.getBestAttachment();
-      }
-      if (!item || !eligible()) return without("noAttachment");
-      attachment = item;
-      const mime = item.attachmentContentType || "";
-      if (item.isFileAttachment?.() === false) return without("link");
-      if (mime !== "application/pdf" && mime !== "application/epub+zip" && !mime.startsWith("image/")) {
-        return without("unsupported");
-      }
-      const path = await item.getFilePathAsync();
-      if (!path || !eligible()) return without("missing");
-      const stat = await IOUtils.stat(path);
+      let source = await this._locate(item, eligible);
+      attachment = source.attachment;
       if (!eligible()) return null;
-      // Avoid reading arbitrarily large attachments into memory just for a preview.
-      if (!stat.size) return without("empty");
-      if (stat.size > 256 * 1024 * 1024) return without("tooLarge");
+      let online = false;
+      if (source.reason && this.coverOf && requested.isRegularItem?.()) {
+        // No preview of its own: a cover found for the book, when that is switched on.
+        let cover = null;
+        try { cover = await this.coverOf(requested, source.reason); } catch (error) { this._log(error); }
+        if (!eligible()) return null;
+        if (cover?.path) {
+          try {
+            const stat = await IOUtils.stat(cover.path);
+            if (stat.size) { source = { attachment: null, mime: cover.mime || "image/jpeg", path: cover.path, stat }; online = true; }
+          } catch (_) {}
+          if (!eligible()) return null;
+        }
+      }
+      if (source.reason) return without(source.reason);
+      if (source.reason === null) return null;
+      const { mime, path, stat } = source;
+      item = source.attachment;
+      const sourceID = online ? `cover:${requestedItemID}` : item.id;
       // The first page keeps the key it always had, so existing previews stay valid.
       const page = mime === "application/pdf" ? this._page(item) : 1;
-      const info = { ...this._describe(item), page };
-      const key = `${item.id}|${path}|${stat.size}|${stat.lastModified}` + (page > 1 ? `|p${page}` : "");
+      const info = online ? { online: true, mime, page: 1 } : { ...this._describe(item), page };
+      const key = this._tierKey(`${sourceID}|${path}|${stat.size}|${stat.lastModified}` + (page > 1 ? `|p${page}` : ""));
+      const attachmentID = online ? null : item.id;
       const ready = this._ready.get(requestedItemID);
       if (ready && ready.key !== key) this._ready.delete(requestedItemID);
       const diskResult = ready?.key === key ? ready.diskResult : this._cache.get(key)?.result;
       if (diskResult?.src.startsWith("file:")) {
-        // A user or disk-cleanup utility may have removed the PNG. Recover it
+        // A user or disk-cleanup utility may have removed the file. Recover it
         // without making every scroll-back read/checksum/base64-encode the file.
         let diskStat;
         try { diskStat = await IOUtils.stat(this._diskPath(key)); } catch (_) {}
@@ -152,7 +258,7 @@ var LibraryThumbnails = class LibraryThumbnails {
             } catch (_) {}
             if (!eligible()) return null;
           }
-          this._rememberReady({ key, requestedItemID, attachmentID: item.id, info }, diskResult);
+          this._rememberReady({ key, requestedItemID, attachmentID, info }, diskResult);
           return diskResult;
         }
         this._forget(key);
@@ -161,7 +267,7 @@ var LibraryThumbnails = class LibraryThumbnails {
         const value = this._cache.get(key);
         this._cache.delete(key);
         this._cache.set(key, value);
-        this._rememberReady({ key, requestedItemID, attachmentID: item.id, info }, value.result, value.failure);
+        this._rememberReady({ key, requestedItemID, attachmentID, info }, value.result, value.failure);
         return value.result;
       }
       // Share the attachment work across parents and unrestricted/visible calls,
@@ -172,13 +278,13 @@ var LibraryThumbnails = class LibraryThumbnails {
       if (!job && this._queue.length + this._diskQueue.length >= this.maxQueuedJobs) return null;
       let resolve;
       const promise = new Promise(done => { resolve = done; });
-      const consumer = { requestedItemID, visibleOnly, resolve };
+      const consumer = { requestedItemID, visibleOnly, background, resolve };
       if (job) {
         job.consumers.push(consumer);
         this._prioritizeQueues();
       }
       else {
-        job = { key, attachmentID: item.id, path, mime, sourceSize: stat.size, page, info,
+        job = { key, attachmentID, path, mime, sourceSize: stat.size, page, info,
           generation, consumers: [consumer] };
         this._pending.set(key, job);
         this._diskQueue.push(job);
@@ -191,6 +297,59 @@ var LibraryThumbnails = class LibraryThumbnails {
     catch (error) {
       this._log(error);
       return without(error?.name === "NotFoundError" ? "missing" : "failed");
+    }
+  }
+
+  /**
+   * One page of an item drawn large, for a closer look: {src, width, height, page,
+   * pages, mime, attachmentID}, {failure} when it has no preview, or null when a
+   * newer call replaced this one. Nothing is kept on disk.
+   */
+  async large(item, { page = null, size = 1600 } = {}) {
+    if (this._destroyed || !item) return null;
+    const token = this._largeToken = (this._largeToken || 0) + 1;
+    const eligible = () => !this._destroyed && token === this._largeToken;
+    const lane = this._largeLane ||= { browser: null, promise: null, abortActive: null, cancelLoad: null, job: null };
+    // Only the newest request matters: a slow page must not delay the next one.
+    lane.abortActive?.();
+    try {
+      let source = await this._locate(item, eligible);
+      if (!eligible()) return null;
+      if (source.reason && this.coverOf && item.isRegularItem?.()) {
+        let cover = null;
+        try { cover = await this.coverOf(item, source.reason); } catch (_) {}
+        if (!eligible()) return null;
+        if (cover?.path) {
+          try {
+            const stat = await IOUtils.stat(cover.path);
+            if (stat.size) source = { attachment: null, mime: cover.mime || "image/jpeg", path: cover.path, stat };
+          } catch (_) {}
+        }
+      }
+      if (!eligible()) return null;
+      if (source.reason !== undefined) return { failure: source.reason || "failed", ...this._describe(source.attachment) };
+      const { attachment, mime, path, stat } = source;
+      const chosen = page === null && mime === "application/pdf" && attachment ? this._page(attachment) : page;
+      const job = { key: "large", large: true, attachmentID: attachment?.id ?? null, path, mime, sourceSize: stat.size,
+        page: Math.max(1, Math.floor(Number(chosen)) || 1), size: Math.max(64, Math.min(4096, Math.floor(size))),
+        info: {}, eligible, consumers: [] };
+      while (lane.job && eligible()) await new Promise(resolve => this.window.setTimeout(resolve, 15));
+      if (!eligible()) return null;
+      lane.job = job;
+      let result;
+      try { result = await this._render(job, lane); }
+      finally { lane.job = null; }
+      if (!eligible()) return null;
+      if (!result) return { failure: "failed", ...this._describe(attachment) };
+      if (result.failure) return { failure: result.failure, ...this._describe(attachment) };
+      const pages = attachment ? this._pageCounts.get(attachment.id) || null : null;
+      return { src: result.src, width: result.width, height: result.height, mime, attachmentID: job.attachmentID,
+        page: job.info.page || job.page, pages };
+    }
+    catch (error) {
+      if (!eligible()) return null;
+      this._log(error);
+      return { failure: error?.name === "NotFoundError" ? "missing" : "failed" };
     }
   }
 
@@ -224,8 +383,8 @@ var LibraryThumbnails = class LibraryThumbnails {
   }
 
   _prioritizeQueues() {
-    const priority = job => Number(job.consumers.some(consumer =>
-      this._priorityItems.has(consumer.requestedItemID)));
+    const priority = job => job.consumers.some(consumer => this._priorityItems.has(consumer.requestedItemID)) ? 2
+      : job.consumers.some(consumer => !consumer.background) ? 1 : 0;
     for (const queue of [this._diskQueue, this._queue]) {
       // Stable sorting preserves FIFO order within the viewport and overscan.
       queue.sort((a, b) => priority(b) - priority(a));
@@ -298,8 +457,9 @@ var LibraryThumbnails = class LibraryThumbnails {
                 // A file that cannot have a preview is an answer, not an error.
                 if (result?.failure) { ({ failure, remember = false } = result); result = null; }
                 else if (result && this._eligible(job.generation, null, false)) {
-                  result = await this._writeDisk(job, result) || result;
+                  result = await this._writeDisk(job, result) || this._tierResult(job, result);
                 }
+                else if (result) result = this._tierResult(job, result);
               }
               if (!this._eligible(job.generation, null, false)) result = failure = null;
               else if (result) {
@@ -329,7 +489,13 @@ var LibraryThumbnails = class LibraryThumbnails {
     let timer;
     let stopped = false;
     const eligible = () => !stopped
-      && this._eligible(job.generation, null, false);
+      && (job.eligible ? job.eligible() : this._eligible(job.generation, null, false));
+    // A closer look is drawn at its own size and never kept; a grid preview is
+    // drawn once in the cache's format, with its reduced copy.
+    const size = job.large ? job.size : this.previewSize;
+    const output = job.large ? { type: this.diskFormat === "webp" ? "image/webp" : "image/png", quality: 0.9 }
+      : { ...(this.diskFormat === "webp" ? { type: "image/webp", quality: this.quality } : {}),
+        ...(this.smallSize ? { smallSize: this.smallSize } : {}) };
     const watchdog = new Promise((_, reject) => {
       lane.abortActive = () => { stopped = true; reject(new Error("Thumbnail render cancelled")); };
       timer = this.window.setTimeout(() => {
@@ -344,6 +510,14 @@ var LibraryThumbnails = class LibraryThumbnails {
           // EPUB previews use the actual cover image, not a rendered book page.
           // PDF and image rendering stays inside Zotero on every platform.
           let bytes, mime = job.mime;
+          if (/^(?:text\/html|application\/xhtml\+xml)$/.test(mime)) {
+            // A saved web page is drawn by its own renderer, scripts and network off.
+            const drawn = await this.snapshots?.render({ path: job.path, size, ...output, eligible });
+            if (!eligible()) return null;
+            if (!drawn?.src) return { failure: drawn?.failure || "failed" };
+            return { src: String(drawn.src), width: Number(drawn.width), height: Number(drawn.height),
+              ...(drawn.small ? { small: drawn.small } : {}), attachmentID: job.attachmentID };
+          }
           if (mime === "application/epub+zip") {
             const cover = await this._epubCover?.extract(job.path, { eligible });
             if (!eligible()) return null;
@@ -360,8 +534,9 @@ var LibraryThumbnails = class LibraryThumbnails {
             ...(localPDF ? { path: job.path, size: job.sourceSize } : { bytes }),
             mime,
             ...(job.page > 1 ? { page: job.page } : {}),
-            maxWidth: this.previewSize,
-            maxHeight: this.previewSize
+            maxWidth: size,
+            maxHeight: size,
+            ...output
           }, rendererWindow);
           const result = await renderer.render(options);
           if (!eligible()) return null;
@@ -376,6 +551,8 @@ var LibraryThumbnails = class LibraryThumbnails {
             src: String(result.src),
             width: Number(result.width),
             height: Number(result.height),
+            ...(result.small ? { small: { src: String(result.small.src), width: Number(result.small.width),
+              height: Number(result.small.height) } } : {}),
             attachmentID: job.attachmentID
           };
         })()
@@ -430,8 +607,11 @@ var LibraryThumbnails = class LibraryThumbnails {
 
   _diskPath(key) {
     if (!this._diskDirectory) return null;
-    const digest = this.Zotero.Utilities.Internal.md5(`v1|${this.previewSize}x${this.previewSize}|` + key);
-    return this._diskDirectory + "/" + digest + ".png";
+    // The reduced copy sits beside the full one, under the same name.
+    const small = key.endsWith("|s");
+    const digest = this.Zotero.Utilities.Internal.md5(`v2|${this.previewSize}x${this.previewSize}|`
+      + (small ? key.slice(0, -2) : key));
+    return this._diskDirectory + "/" + digest + (small ? ".s." : ".") + this.diskFormat;
   }
 
   async _ensureDisk() {
@@ -439,7 +619,15 @@ var LibraryThumbnails = class LibraryThumbnails {
     if (!this._diskReady) {
       this._diskReady = IOUtils.makeDirectory(this._diskDirectory, {
         ignoreExisting: true, createAncestors: true, permissions: 0o700
-      }).then(() => { this._scheduleDiskPrune(); return true; }).catch(error => {
+      }).then(() => {
+        this._scheduleDiskPrune();
+        // The PNG cache of earlier versions is never read again.
+        if (this._legacyDirectory) {
+          try { IOUtils.remove(this._legacyDirectory, { recursive: true, ignoreAbsent: true })?.catch?.(() => {}); }
+          catch (_) {}
+        }
+        return true;
+      }).catch(error => {
         this._diskDisabled = true;
         this._log(error);
         return false;
@@ -448,50 +636,68 @@ var LibraryThumbnails = class LibraryThumbnails {
     return this._diskReady;
   }
 
-  // Verify all chunk checksums as well as PNG dimensions. A damaged cache file
-  // must trigger regeneration, never a permanently broken image in the grid.
-  _pngDimensions(bytes) {
-    const signature = [137, 80, 78, 71, 13, 10, 26, 10];
-    if (bytes.length < 45 || bytes.length > this._maxPNGBytes
-      || signature.some((value, index) => bytes[index] !== value)) return null;
-    const read32 = offset => ((bytes[offset] * 0x1000000) + (bytes[offset + 1] << 16)
-      + (bytes[offset + 2] << 8) + bytes[offset + 3]) >>> 0;
-    if (!this._crcTable) {
-      this._crcTable = new Uint32Array(256);
-      for (let n = 0; n < 256; n++) {
-        let c = n;
-        for (let k = 0; k < 8; k++) c = (c & 1) ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-        this._crcTable[n] = c >>> 0;
-      }
+  // The pixel size a cache file announces in its first bytes, PNG or WebP, or
+  // null when it is neither or larger than a preview can be. The grid reports a
+  // file that then fails to decode with discard(), so it is drawn again.
+  _dimensions(bytes) {
+    if (!bytes || bytes.length < 30) return null;
+    const text = (offset, length) => String.fromCharCode(...bytes.subarray(offset, offset + length));
+    let width = 0, height = 0;
+    if (bytes[0] === 137 && text(1, 3) === "PNG" && bytes[4] === 13 && bytes[5] === 10 && bytes[6] === 26 && bytes[7] === 10) {
+      if (text(12, 4) !== "IHDR") return null;
+      const read32 = offset => ((bytes[offset] * 0x1000000) + (bytes[offset + 1] << 16)
+        + (bytes[offset + 2] << 8) + bytes[offset + 3]) >>> 0;
+      width = read32(16); height = read32(20);
     }
-    let dimensions = null, hasData = false;
-    for (let offset = 8; offset + 12 <= bytes.length;) {
-      const length = read32(offset);
-      const end = offset + 8 + length;
-      if (end + 4 > bytes.length) return null;
-      let crc = 0xffffffff;
-      for (let i = offset + 4; i < end; i++) crc = this._crcTable[(crc ^ bytes[i]) & 255] ^ (crc >>> 8);
-      if (((crc ^ 0xffffffff) >>> 0) !== read32(end)) return null;
-      const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8));
-      if (offset === 8) {
-        if (type !== "IHDR" || length !== 13) return null;
-        const width = read32(offset + 8), height = read32(offset + 12);
-        if (!width || width > this.previewSize || !height || height > this.previewSize) return null;
-        dimensions = { width, height };
+    else if (text(0, 4) === "RIFF" && text(8, 4) === "WEBP") {
+      const kind = text(12, 4);
+      if (kind === "VP8 ") {
+        if (bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) return null;
+        width = (bytes[26] | (bytes[27] << 8)) & 0x3fff;
+        height = (bytes[28] | (bytes[29] << 8)) & 0x3fff;
       }
-      if (type === "IDAT") hasData = true;
-      if (type === "IEND") return length === 0 && end + 4 === bytes.length && hasData ? dimensions : null;
-      offset = end + 4;
+      else if (kind === "VP8L") {
+        if (bytes[20] !== 0x2f) return null;
+        const bits = (bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24)) >>> 0;
+        width = (bits & 0x3fff) + 1;
+        height = ((bits >>> 14) & 0x3fff) + 1;
+      }
+      else if (kind === "VP8X") {
+        width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+        height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      }
+      else return null;
     }
-    return null;
+    else return null;
+    if (!width || width > this.previewSize || !height || height > this.previewSize) return null;
+    return { width, height };
   }
 
-  _pngDataURL(bytes) {
+  // Kept under its earlier name for callers that validate a PNG.
+  _pngDimensions(bytes) {
+    return bytes && bytes.length <= this._maxPNGBytes ? this._dimensions(bytes) : null;
+  }
+
+  _dataURL(bytes) {
     let binary = "";
     for (let offset = 0; offset < bytes.length; offset += 32768) {
       binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
     }
-    return "data:image/png;base64," + this.window.btoa(binary);
+    return `data:image/${this.diskFormat};base64,` + this.window.btoa(binary);
+  }
+
+  // The bytes of a data URL in the cache's format, or null for anything else.
+  _decoded(src) {
+    const prefix = `data:image/${this.diskFormat};base64,`;
+    if (typeof src !== "string" || !src.startsWith(prefix)) return null;
+    const text = src.slice(prefix.length);
+    if (typeof Uint8Array.fromBase64 === "function") {
+      try { return Uint8Array.fromBase64(text); } catch (_) { return null; }
+    }
+    const binary = this.window.atob(text);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+    return bytes;
   }
 
   _diskResult(job, dimensions, stat) {
@@ -500,9 +706,19 @@ var LibraryThumbnails = class LibraryThumbnails {
       attachmentID: job.attachmentID, cacheSize: stat.size, cacheModified: stat.lastModified } : null;
   }
 
+  // What a render answers for the size this job asked for.
+  _tierResult(job, result) {
+    const small = job.key.endsWith("|s") && result.small;
+    const chosen = small || result;
+    return { src: chosen.src, width: chosen.width, height: chosen.height, attachmentID: job.attachmentID };
+  }
+
   _rememberReady(job, result, failure = null) {
     this._ready.set(job.requestedItemID, { key: job.key, attachmentID: job.attachmentID,
       diskResult: result?.src.startsWith("file:") ? result : null });
+    if (result && this.onReady) {
+      try { this.onReady(job.requestedItemID, result); } catch (_) {}
+    }
     if (job.info) {
       const pages = this._pageCounts.get(job.attachmentID);
       this._status.set(job.requestedItemID, { ...job.info, reason: result ? null : failure || "failed",
@@ -516,9 +732,11 @@ var LibraryThumbnails = class LibraryThumbnails {
     try {
       let stat = await IOUtils.stat(path);
       if (!stat.size || stat.size > this._maxPNGBytes) throw new Error("Invalid thumbnail cache size");
-      const bytes = await IOUtils.read(path, { maxBytes: this._maxPNGBytes + 1 });
-      const dimensions = this._pngDimensions(bytes);
-      if (!dimensions) throw new Error("Invalid thumbnail cache PNG");
+      // Its first bytes say what the file is and how large the image is: the
+      // image itself is read once, by the grid, when it is shown.
+      const head = await IOUtils.read(path, { maxBytes: 64 });
+      const dimensions = this._dimensions(head);
+      if (!dimensions) throw new Error("Invalid thumbnail cache file");
       // Explicitly limited caches use filesystem timestamps as their disk LRU.
       if ((Number.isFinite(this.maxDiskEntries) || Number.isFinite(this.maxDiskBytes))
         && Date.now() - stat.lastModified > 3600000) {
@@ -528,7 +746,8 @@ var LibraryThumbnails = class LibraryThumbnails {
         } catch (_) {}
       }
       return this._diskResult(job, dimensions, stat)
-        || { src: this._pngDataURL(bytes), ...dimensions, attachmentID: job.attachmentID };
+        || { src: this._dataURL(await IOUtils.read(path, { maxBytes: this._maxPNGBytes + 1 })), ...dimensions,
+          attachmentID: job.attachmentID };
     }
     catch (error) {
       // Missing entries are normal. Removing a corrupt/oversized entry is safe,
@@ -541,21 +760,36 @@ var LibraryThumbnails = class LibraryThumbnails {
   }
 
   async _writeDisk(job, result) {
-    if (!(await this._ensureDisk()) || !result.src.startsWith("data:image/png;base64,")) return;
+    if (!(await this._ensureDisk())) return;
+    const bytes = this._decoded(result.src);
+    if (!bytes) return;
     try {
-      const binary = this.window.atob(result.src.slice(22));
-      if (binary.length > this._maxPNGBytes) return;
-      const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
-      if (!this._pngDimensions(bytes)) return;
-      const path = this._diskPath(job.key);
+      if (bytes.length > this._maxPNGBytes || !this._dimensions(bytes)) return;
+      const small = job.key.endsWith("|s");
+      const base = small ? job.key.slice(0, -2) : job.key;
       // A collection change can cancel a consumer while its disk write is still
       // settling. A new request for that key must get a distinct atomic temp file.
-      const nonce = this._diskNonce + (++this._diskWriteSequence).toString(36);
-      await IOUtils.write(path, bytes, { tmpPath: path + "." + nonce + ".tmp", permissions: 0o600 });
-      this._diskWrites++;
+      const write = async (key, data) => {
+        const path = this._diskPath(key);
+        const nonce = this._diskNonce + (++this._diskWriteSequence).toString(36);
+        await IOUtils.write(path, data, { tmpPath: path + "." + nonce + ".tmp", permissions: 0o600 });
+        this._diskWrites++;
+        return path;
+      };
+      const path = await write(base, bytes);
+      let smallPath = null, smallShape = null;
+      if (this.smallSize) {
+        // An image that is already small is its own reduced copy.
+        const reduced = result.small ? this._decoded(result.small.src) : bytes;
+        smallShape = reduced && this._dimensions(reduced);
+        if (smallShape && reduced.length <= this._maxPNGBytes) smallPath = await write(base + "|s", reduced);
+      }
       // Prune in a deferred batch, keeping up to maxDiskEntries previews (2,000 by default).
-      // Coalesce writes so cleanup does not scan the library for every PNG.
+      // Coalesce writes so cleanup does not scan the library for every file.
       if (Number.isFinite(this.maxDiskEntries) || Number.isFinite(this.maxDiskBytes)) this._scheduleDiskPrune();
+      if (small) {
+        return smallPath ? this._diskResult(job, smallShape, await IOUtils.stat(smallPath)) : undefined;
+      }
       return this._diskResult(job, result, await IOUtils.stat(path));
     }
     catch (error) {
@@ -583,12 +817,14 @@ var LibraryThumbnails = class LibraryThumbnails {
     const limited = Number.isFinite(this.maxDiskEntries) || Number.isFinite(this.maxDiskBytes);
     const children = (await IOUtils.getChildren(this._diskDirectory))
       .filter(path => limited || path.endsWith(".tmp"));
-    const files = [];
+    // A preview is its full-size file and, beside it, its reduced copy: they are
+    // counted, kept and removed together.
+    const previews = new Map();
     // Limit concurrent disk operations and yield between batches so a large
     // pre-existing cache cannot monopolize the Zotero window's event loop.
     for (let offset = 0; offset < children.length && !this._destroyed; offset += 32) {
       const batch = children.slice(offset, offset + 32)
-        .filter(path => /\/[0-9a-f]{32}\.png(?:\.[a-z0-9]+\.tmp)?$/.test(path));
+        .filter(path => /\/[0-9a-f]{32}(?:\.s)?\.(?:png|webp)(?:\.[a-z0-9]+\.tmp)?$/.test(path));
       const stats = await Promise.all(batch.map(async path => {
         try { return { path, ...(await IOUtils.stat(path)) }; } catch (_) { return null; }
       }));
@@ -600,23 +836,121 @@ var LibraryThumbnails = class LibraryThumbnails {
             try { await IOUtils.remove(file.path, { ignoreAbsent: true }); } catch (_) {}
           }
         }
-        else files.push(file);
+        else {
+          const name = file.path.match(/\/([0-9a-f]{32})(?:\.s)?\.(?:png|webp)$/)[1];
+          const preview = previews.get(name) || { paths: [], size: 0, lastModified: 0 };
+          preview.paths.push(file.path);
+          preview.size += file.size;
+          preview.lastModified = Math.max(preview.lastModified, file.lastModified);
+          previews.set(name, preview);
+        }
       }
       await new Promise(resolve => this.window.setTimeout(resolve, 0));
     }
-    files.sort((a, b) => b.lastModified - a.lastModified);
+    const files = [...previews.values()].sort((a, b) => b.lastModified - a.lastModified);
     let bytes = 0, count = 0;
     for (let offset = 0; offset < files.length && !this._destroyed; offset += 16) {
       const remove = [];
       for (const file of files.slice(offset, offset + 16)) {
         if (count >= this.maxDiskEntries || bytes + file.size > this.maxDiskBytes) {
-          remove.push(IOUtils.remove(file.path, { ignoreAbsent: true }).catch(() => {}));
+          for (const path of file.paths) remove.push(IOUtils.remove(path, { ignoreAbsent: true }).catch(() => {}));
         }
         else { count++; bytes += file.size; }
       }
       await Promise.all(remove);
       await new Promise(resolve => this.window.setTimeout(resolve, 0));
     }
+  }
+
+  /** How much the cache holds on disk: {previews, bytes}. */
+  async diskUsage() {
+    if (!this._diskDirectory || !(await this._ensureDisk())) return { previews: 0, bytes: 0 };
+    const names = new Set();
+    let bytes = 0;
+    let children = [];
+    try { children = await IOUtils.getChildren(this._diskDirectory); } catch (_) {}
+    for (let offset = 0; offset < children.length && !this._destroyed; offset += 64) {
+      const sizes = await Promise.all(children.slice(offset, offset + 64).map(async path => {
+        const match = path.match(/\/([0-9a-f]{32})(?:\.s)?\.(?:png|webp)$/);
+        if (!match) return 0;
+        try { const { size } = await IOUtils.stat(path); names.add(match[1]); return size; } catch (_) { return 0; }
+      }));
+      for (const size of sizes) bytes += size;
+    }
+    return { previews: names.size, bytes };
+  }
+
+  /** Remove every preview kept on disk and in memory; they are drawn again when shown. */
+  async emptyDisk() {
+    this.clear();
+    if (!this._diskDirectory || !(await this._ensureDisk())) return;
+    let children = [];
+    try { children = await IOUtils.getChildren(this._diskDirectory); } catch (_) {}
+    for (let offset = 0; offset < children.length; offset += 64) {
+      await Promise.all(children.slice(offset, offset + 64)
+        .filter(path => /\/[0-9a-f]{32}(?:\.s)?\.(?:png|webp)(?:\.[a-z0-9]+\.tmp)?$/.test(path))
+        .map(path => IOUtils.remove(path, { ignoreAbsent: true }).catch(() => {})));
+    }
+  }
+
+  /** The image shown for this item could not be decoded: forget it and its files. */
+  async discard(itemID) {
+    const ready = this._ready.get(itemID);
+    if (!ready) return;
+    this._forget(ready.key);
+    const base = ready.key.endsWith("|s") ? ready.key.slice(0, -2) : ready.key;
+    for (const key of this.smallSize ? [base, base + "|s"] : [base]) {
+      this._forget(key);
+      try { await IOUtils.remove(this._diskPath(key), { ignoreAbsent: true }); } catch (_) {}
+    }
+  }
+
+  /**
+   * Draw, while nobody is using the computer and nothing is wanted on screen,
+   * the previews of these items that are not on disk yet, one at a time.
+   * onPrepare({done, total}) follows the progress; a new list replaces the old.
+   */
+  prepare(items, onPrepare = null) {
+    this.stopPreparing();
+    if (this._destroyed || !items?.length) return;
+    this._prepare = { items: [...items], index: 0, onPrepare };
+    this._prepareSoon(500);
+  }
+
+  stopPreparing() {
+    this._prepare = null;
+    this.window.clearTimeout(this._prepareTimer);
+    this._prepareTimer = null;
+  }
+
+  _prepareSoon(delay) {
+    if (this._destroyed || !this._prepare) return;
+    this.window.clearTimeout(this._prepareTimer);
+    this._prepareTimer = this.window.setTimeout(() => { this._prepareTimer = null; this._prepareStep(); }, delay);
+  }
+
+  async _prepareStep() {
+    const run = this._prepare;
+    if (!run || this._destroyed || this._preparing) return;
+    if (run.index >= run.items.length) {
+      this._prepare = null;
+      try { run.onPrepare?.({ done: run.items.length, total: run.items.length }); } catch (_) {}
+      return;
+    }
+    // Never in the way: what the grid wants comes first, and so does the person.
+    if (this._queue.length || this._diskQueue.length || this._renderers.some(lane => lane.job)
+      || !(this.idleTime() >= this.prepareIdle)) return this._prepareSoon(1000);
+    const item = run.items[run.index++];
+    let waited = false;
+    this._preparing = true;
+    try {
+      if (!this._ready.has(item.id)) { waited = true; await this.get(item, { background: true }); }
+    }
+    catch (_) {}
+    finally { this._preparing = false; }
+    if (this._prepare !== run) return;
+    try { run.onPrepare?.({ done: run.index, total: run.items.length }); } catch (_) {}
+    this._prepareSoon(waited ? 40 : 0);
   }
 
   _remember(key, result, attachmentID, failure = null) {
@@ -665,6 +999,7 @@ var LibraryThumbnails = class LibraryThumbnails {
   }
 
   clearQueue() {
+    this.stopPreparing();
     this._generation++;
     this._queue.length = this._diskQueue.length = 0;
     for (const job of this._pending.values()) this._finish(job, null);
@@ -695,7 +1030,10 @@ var LibraryThumbnails = class LibraryThumbnails {
     this.window.clearTimeout(this._pruneTimer);
     this._pruneTimer = null;
     this.clear();
+    this._largeToken = (this._largeToken || 0) + 1;
     for (const lane of this._renderers) this._resetRenderer(lane);
+    if (this._largeLane) { this._largeLane.abortActive?.(); this._resetRenderer(this._largeLane); }
+    try { this.snapshots?.destroy?.(); } catch (_) {}
   }
 
   _log(error) {

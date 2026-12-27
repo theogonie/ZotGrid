@@ -327,6 +327,10 @@ test("initialized icon view accepts drops anywhere in its root and removes liste
   grid.doc = { getElementById: id => nodes.get(id), documentElement: node(), createElementNS: node };
   grid.window.ResizeObserver = class { observe() {} disconnect() {} };
   grid.window.setInterval = () => 1;
+  // The window itself is listened to, for the list-or-grid shortcut.
+  const windowListeners = new Map();
+  grid.window.addEventListener = (type, listener) => windowListeners.set(type, listener);
+  grid.window.removeEventListener = type => windowListeners.delete(type);
   grid.refresh = () => {};
   Zotero.Notifier = { registerObserver: () => 1, unregisterObserver() {} };
   const received = [];
@@ -341,6 +345,8 @@ test("initialized icon view accepts drops anywhere in its root and removes liste
     root.listeners.get(type)(event);
     assert.deepEqual(received.at(-1), { type, event });
   }
+  assert.equal(typeof windowListeners.get("keydown"), "function");
   grid.destroy();
   for (const type of ["dragover", "drop", "dragleave"]) assert.equal(root.listeners.has(type), false, type);
+  assert.equal(windowListeners.size, 0, "the window is left as it was found");
 });

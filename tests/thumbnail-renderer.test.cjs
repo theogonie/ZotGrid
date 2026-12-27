@@ -7,11 +7,13 @@ const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "../thumbnail-renderer.js"), "utf8")
   .replace(/^import \* as pdfjsLib from [^\n]+;\n/m, "");
 
-function fixture({ imageWidth = 300, imageHeight = 450, readPDF } = {}) {
+function fixture({ imageWidth = 300, imageHeight = 450, readPDF, blobs = false } = {}) {
   const messages = [], channels = [], listeners = new Map(), canvases = [], workers = [];
   const originalRequest = () => { throw new Error("Hidden document animation frames must not be used"); };
   const originalCancel = () => {};
   const imageState = { revoked: [], draws: [] };
+  // With blobs, canvases encode as Zotero's do: asked now, answered later.
+  const encodings = { asked: [], answer: [], urls: 0 };
   class MessageChannel {
     constructor() {
       this.port1 = { closed: false, onmessage: null, close() { this.closed = true; } };
@@ -49,15 +51,23 @@ function fixture({ imageWidth = 300, imageHeight = 450, readPDF } = {}) {
     assert.equal(type, "canvas");
     const canvas = { width: 0, height: 0, getContext: () => ({ fillRect() {},
       drawImage(image, x, y, width, height) { imageState.draws.push({ x, y, width, height }); }
-    }), toDataURL: () => "data:image/png;base64,fixture" };
+    }), toDataURL: () => { encodings.urls++; return "data:image/png;base64,fixture"; } };
+    if (blobs) canvas.toBlob = (callback, type, quality) => {
+      const blob = { type, width: canvas.width, height: canvas.height };
+      encodings.asked.push({ ...blob, quality });
+      encodings.answer.push(failed => callback(failed ? null : blob));
+    };
     canvases.push(canvas);
     return canvas;
   } };
-  vm.runInNewContext(source, { window, document, pdfjsLib, Blob, ...(readPDF ? { IOUtils: { read: readPDF } } : {}),
+  class FileReader {
+    readAsDataURL(blob) { Promise.resolve().then(() => { this.result = `data:${blob.type};base64,${blob.width}x${blob.height}`; this.onload(); }); }
+  }
+  vm.runInNewContext(source, { window, document, pdfjsLib, Blob, ...(blobs ? { FileReader } : {}), ...(readPDF ? { IOUtils: { read: readPDF } } : {}),
     URL: { createObjectURL: () => "blob:cover", revokeObjectURL: value => imageState.revoked.push(value) },
     Image: class { constructor() { this.naturalWidth = imageWidth; this.naturalHeight = imageHeight; } async decode() {} },
     Event: class { constructor(type) { this.type = type; } } });
-  return { window, pdfjsLib, channels, messages, canvases, workers, originalRequest, originalCancel, imageState,
+  return { window, pdfjsLib, channels, messages, canvases, workers, originalRequest, originalCancel, imageState, encodings,
     flushOne() { messages.shift()?.(); }, unload() { window.dispatchEvent({ type: "unload" }); } };
 }
 
@@ -409,4 +419,45 @@ test("an image that cannot be decoded is reported as damaged without drawing", a
     Event: class { constructor(type) { this.type = type; } } });
   assert.deepEqual({ ...(await renderer.render({ bytes: new Uint8Array([1]), mime: "image/png" })) }, { failure: "damaged" });
   harness.unload();
+});
+
+test("a preview is encoded off the main thread, its two sizes at the same time", async () => {
+  const harness = fixture({ imageWidth: 600, imageHeight: 900, blobs: true });
+  const pending = harness.window.LibraryThumbnailRenderer.render({ bytes: new Uint8Array([1]), mime: "image/png",
+    maxWidth: 800, maxHeight: 800, type: "image/webp", quality: 0.82, smallSize: 320 });
+  for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+  // Both were asked for before either was answered, and nothing was encoded on the spot.
+  assert.deepEqual(harness.encodings.asked, [
+    { type: "image/webp", width: 534, height: 800, quality: 0.82 },
+    { type: "image/webp", width: 214, height: 320, quality: 0.82 }]);
+  assert.equal(harness.encodings.urls, 0);
+  for (const answer of harness.encodings.answer) answer();
+  const result = await pending;
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), { src: "data:image/webp;base64,534x800", width: 534, height: 800,
+    small: { src: "data:image/webp;base64,214x320", width: 214, height: 320 } });
+  // Every canvas is given back: the full one, the halved one and the small one.
+  assert.equal(harness.canvases.length, 3);
+  assert.ok(harness.canvases.every(canvas => canvas.width === 0 && canvas.height === 0));
+  assert.deepEqual(harness.imageState.revoked, ["blob:cover"]);
+});
+
+test("an image already small enough is kept in one size, and a failed encoding rejects", async () => {
+  const small = fixture({ imageWidth: 200, imageHeight: 300, blobs: true });
+  const one = small.window.LibraryThumbnailRenderer.render({ bytes: new Uint8Array([1]), mime: "image/png",
+    maxWidth: 800, maxHeight: 800, type: "image/webp", quality: 0.82, smallSize: 320 });
+  for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+  assert.equal(small.encodings.asked.length, 1);
+  small.encodings.answer[0]();
+  const result = await one;
+  assert.equal(result.small, undefined);
+  assert.equal(result.src, "data:image/webp;base64,200x300");
+
+  const failing = fixture({ imageWidth: 600, imageHeight: 900, blobs: true });
+  const lost = failing.window.LibraryThumbnailRenderer.render({ bytes: new Uint8Array([1]), mime: "image/png",
+    maxWidth: 800, maxHeight: 800, type: "image/webp", quality: 0.82, smallSize: 320 });
+  for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+  failing.encodings.answer[0](true);
+  failing.encodings.answer[1]();
+  await assert.rejects(lost, /could not be encoded/);
+  assert.ok(failing.canvases.every(canvas => canvas.width === 0 && canvas.height === 0));
 });
