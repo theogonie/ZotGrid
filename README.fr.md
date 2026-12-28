@@ -35,6 +35,8 @@ Conçu pour **Zotero 9.0.x et 10.0.x**. La version 0.4.0 n'a été vérifiée qu
 
 À partir de la version 0.4.0, Zotero trouve de lui-même les versions suivantes de ZotGrid, grâce au fichier de mise à jour joint aux releases de ce dépôt. Les versions jusqu'à la 0.3.0 n'avaient pas d'adresse de mise à jour : en venant de l'une d'elles, il faut installer la 0.4.0 une fois à la main. Les réglages sont conservés, et les aperçus sont générés une nouvelle fois, dans le nouveau format.
 
+**Installer une nouvelle version à la main.** Installer le nouveau fichier par-dessus l'ancien, sans cliquer **Remove** avant. Dans Zotero 10.0.11, retirer une extension puis l'installer de nouveau dans la même fenêtre des extensions la fait disparaître au redémarrage suivant : le retrait reste en attente, et Zotero l'applique à la version qui vient d'être installée. Après un **Remove**, cliquer **Undo** ou fermer la fenêtre des extensions avant d'installer.
+
 ZotGrid porte le même identifiant d'extension que le ZoteroThumbLibrary d'origine, dont les [releases](https://github.com/gchapron/ZoteroThumbLibrary/releases) contiennent l'extension d'origine sans les modifications de ce fork : installer l'un remplace l'autre et conserve vos réglages. L'extension se désactive ou se supprime depuis la fenêtre Extensions de Zotero. La désactiver garde ses aperçus sur le disque ; la supprimer les efface, sans jamais toucher aux fichiers de Zotero.
 
 Pour construire le paquet à partir des sources, voir [Construction et tests](#construction-et-tests).

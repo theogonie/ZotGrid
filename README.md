@@ -33,6 +33,8 @@ Built for **Zotero 9.0.x and 10.0.x**. Version 0.4.0 was checked in **Zotero 10.
 
 From version 0.4.0 on, Zotero finds later versions of ZotGrid by itself, through the update file attached to the releases of this repository. Versions up to 0.3.0 had no update address: coming from one of them, install 0.4.0 once by hand. Settings are kept, and the previews are generated once more, in the new format.
 
+**Installing a new version by hand.** Install the new file over the old one, without clicking **Remove** first. In Zotero 10.0.11, removing a plugin and then installing it again in the same Plugins window makes it disappear at the next restart: the removal stays pending, and Zotero applies it to the version just installed. After a **Remove**, click **Undo** or close the Plugins window before installing.
+
 ZotGrid has the same plugin ID as the original ZoteroThumbLibrary, whose [releases](https://github.com/gchapron/ZoteroThumbLibrary/releases) contain the original plugin without the changes of this fork: installing one replaces the other and keeps your settings. The plugin can be switched off or removed from Zotero's Plugins window. Switching it off keeps its previews on disk; removing it deletes them, and never touches Zotero's own files.
 
 To build the package from the source, see [Build and test](#build-and-test).
