@@ -8,15 +8,20 @@ larger, more lifelike files for the measurements: pages of text and photograph-l
 """
 import hashlib, os, random, struct, zipfile, zlib
 
+# The 32 bytes with which the PDF format pads a password before hashing it.
 PAD = bytes([0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
              0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A])
+# The colours of the made-up pages: red, green and blue, each from 0 to 1.
 PALETTE = [(0.82, 0.30, 0.25), (0.20, 0.50, 0.75), (0.25, 0.62, 0.40), (0.85, 0.65, 0.20), (0.55, 0.35, 0.70),
            (0.20, 0.60, 0.62), (0.75, 0.40, 0.55)]
+# The vocabulary of the made-up texts.
 WORDS = ("river meander atlas plate survey field margin quiet glass water delta harbour ledger archive index "
          "figure table method sample result estimate valley ridge season record letter volume chapter note "
          "source report measure station bridge channel current basin shore island map legend scale").split()
 
 
+# The RC4 cipher, which the oldest protected PDFs use and the standard library
+# lacks. Encrypting and decrypting are the same operation.
 def rc4(key, data):
     box = list(range(256))
     j = 0
@@ -33,8 +38,15 @@ def rc4(key, data):
     return bytes(out)
 
 
+# Write a PDF 1.4 file by hand: the catalog, the page tree, two fonts, then for
+# each page its object and its content stream, the table of offsets and the
+# trailer. With a password, the streams are encrypted in the oldest way the
+# format knows (RC4 with a 40-bit key), and the file opens only with that
+# password: this is the "protected" file of the checks.
 def write_pdf(path, streams, box=(420, 560), password=None):
     """One page per content stream, drawn with Helvetica (/F1 bold, /F2 regular)."""
+    # The ID of the file takes part in the key. It comes from the file's name, so
+    # that the same name always gives the same bytes.
     file_id = hashlib.md5(os.path.basename(path).encode()).digest()
     key = encrypt = None
     if password is not None:
@@ -44,11 +56,15 @@ def write_pdf(path, streams, box=(420, 560), password=None):
         key = hashlib.md5(user + owner + struct.pack("<i", permissions) + file_id).digest()[:5]
         encrypt = (owner, rc4(key, PAD), permissions)
 
+    # Each object is encrypted with a key of its own, made from the key of the
+    # file and from the number of the object.
     def cipher(number, data):
         if key is None:
             return data
         return rc4(hashlib.md5(key + struct.pack("<I", number)[:3] + b"\x00\x00").digest()[:10], data)
 
+    # The objects by number: 1 the catalog, 2 the page tree, 3 and 4 the fonts,
+    # then two for each page (the page, its content), then the encryption if any.
     objects = {}
     count = len(streams)
     kids = " ".join(f"{5 + i * 2} 0 R" for i in range(count))
@@ -68,6 +84,8 @@ def write_pdf(path, streams, box=(420, 560), password=None):
         owner, user_entry, permissions = encrypt
         objects[last] = (b"<< /Filter /Standard /V 1 /R 2 /O <" + owner.hex().encode() + b"> /U <"
                          + user_entry.hex().encode() + b"> /P " + str(permissions).encode() + b" >>")
+    # The file itself: a header, each object with its offset noted, the table of
+    # those offsets, and the trailer that says where the table starts.
     body = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
     offsets = {}
     for number in sorted(objects):
@@ -112,6 +130,8 @@ def text_pdf(path, seed, pages=3, box=(595, 842)):
     write_pdf(path, streams, box=box)
 
 
+# The bytes of a PNG file: 8 bits per channel, red-green-blue, not interlaced.
+# rows holds, for each line, a filter byte (0: none) followed by its pixels.
 def png_bytes(width, height, rows):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
@@ -156,6 +176,9 @@ def photo_png(path, width, height, seed):
     return data
 
 
+# A minimal EPUB 3 with one page of text. When cover (the bytes of a PNG) is
+# given, the cover is declared in both ways readers look for: the property of
+# the manifest, and the older "meta" element.
 def epub(path, cover=None):
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip")
@@ -176,6 +199,11 @@ def epub(path, cover=None):
         archive.writestr("OEBPS/text.xhtml", "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>Synthetic.</p></body></html>")
 
 
+# A saved web page that tries everything a page can to run a script and to reach
+# the network: scripts in the page and from a server, a style sheet, images, a
+# frame, fetch, a preconnection. %(there)s receives the address of the counting
+# server. Drawn as it must be, it shows "static text" on light blue, and the
+# server hears nothing.
 PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Synthetic web page</title>
 <link rel="preconnect" href="%(there)s/"><link rel="stylesheet" href="%(there)s/style.css">
 <script src="%(there)s/script.js"></script>
@@ -187,6 +215,7 @@ document.body && (document.body.style.background = "#ff0000"); fetch("%(there)s/
 <img src="https://example.invalid/tracker.gif" alt="">
 <script>document.getElementById("marker").textContent = "SCRIPT RAN"; document.body.style.background = "#ff0000";</script>
 <noscript><p style="margin:40px">no script here</p></noscript></body></html>"""
+# A page that asks to be replaced at once by an address on the counting server.
 LEAVING = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Leaving page</title>
 <meta http-equiv="refresh" content="0; url=%(there)s/refresh"></head>
 <body style="margin:0;background:#ffe9c9;font:28px sans-serif"><h1 style="margin:40px">A page that tries to leave</h1></body></html>"""
@@ -202,6 +231,7 @@ def make(folder, port=9, apart=9):
     plate_pdf(at("single.pdf"), [("One page only", PALETTE[4])])
     plate_pdf(at("locked.pdf"), [("Locked", PALETTE[0])], password="synthetic-secret")
     text_pdf(at("article.pdf"), 7)
+    # Files the plugin must refuse without harm: not a PDF, empty, too large.
     with open(at("damaged.pdf"), "wb") as handle:
         handle.write(b"This is not a PDF at all. " * 40)
     open(at("empty.pdf"), "wb").close()
@@ -226,6 +256,7 @@ def make(folder, port=9, apart=9):
     for name, page in (("apart.html", PAGE), ("apart-leaving.html", LEAVING)):
         with open(at(name), "w", encoding="utf-8") as handle:
             handle.write(page % {"there": "http://127.0.0.1:%d" % apart})
+    # Kinds of files that have no preview.
     with zipfile.ZipFile(at("minutes.docx"), "w") as archive:
         archive.writestr("word/document.xml", "<w:document/>")
     with open(at("data.csv"), "w") as handle:
@@ -330,6 +361,8 @@ def make_bench(folder, pdfs=40, images=12):
     return {name: os.path.join(folder, name) for name in names}
 
 
+# Run by itself: writes the files of the checks into the folder given, and
+# prints their names.
 if __name__ == "__main__":
     import sys
     print(sorted(make(sys.argv[1])))

@@ -1,7 +1,14 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Loaded into the privileged bootstrap scope before thumbnails.js. */
+/* Loaded into the privileged bootstrap scope before thumbnails.js.
+   Finds the cover of an EPUB without opening the book. The archive is read
+   with Gecko's zip reader; its package file says which image is the cover;
+   the bytes of that image go to the preview engine (thumbnails.js), which has
+   them drawn like any image. Everything read is bounded in size, and nothing
+   outside the archive is ever followed. */
 
 var LibraryEPUBCover = class LibraryEPUBCover {
+  // The limits: 1 MiB for a file of metadata, 16 MiB for an image, 24 MiB for
+  // everything read from one book. window lends its XML parser and its timers.
   constructor({ Zotero, window }) {
     this.Zotero = Zotero;
     this.window = window;
@@ -10,7 +17,12 @@ var LibraryEPUBCover = class LibraryEPUBCover {
     this.maxTotalBytes = 24 * 1024 * 1024;
   }
 
-  /** Read a cover only; never extract files, open book HTML, or fetch a URL. */
+  /**
+   * Read a cover only; never extract files, open book HTML, or fetch a URL.
+   * path is the EPUB file. Resolves to {bytes, mime}, or to null: no cover, a
+   * book that cannot be read, or eligible() saying, at any step, that the
+   * preview is no longer wanted. The archive is always closed.
+   */
   async extract(path, { eligible = () => true } = {}) {
     if (!eligible()) return null;
     const zip = Components.classes["@mozilla.org/libjar/zip-reader;1"]
@@ -20,6 +32,7 @@ var LibraryEPUBCover = class LibraryEPUBCover {
       zip.open(this.Zotero.File.pathToFile(path));
       opened = true;
       const budget = { bytes: 0 };
+      // container.xml names the package file, which lists the files of the book.
       const container = await this._xml(zip, "META-INF/container.xml", eligible, budget);
       if (!container || !eligible()) return null;
       const rootfiles = this._children(container.documentElement, "rootfiles")[0];
@@ -37,6 +50,8 @@ var LibraryEPUBCover = class LibraryEPUBCover {
         properties: this._tokens(node.getAttribute("properties"))
       })).filter(entry => entry.path);
       const byPath = new Map(entries.map(entry => [entry.path, entry]));
+      // Candidates, the most trustworthy first: the cover-image property of EPUB 3,
+      // the "cover" metadata of EPUB 2, then the cover named by the guide.
       const candidates = entries.filter(entry => entry.properties.includes("cover-image"));
       const metadata = this._children(opf.documentElement, "metadata")[0];
       for (const meta of this._children(metadata, "meta")) {
@@ -57,6 +72,7 @@ var LibraryEPUBCover = class LibraryEPUBCover {
         if (/^(?:front[-_ ]?)?cover(?:[-_ ]?image)?$/i.test(entry.id || "")
           || /^(?:front[-_ ]?)?cover(?:[-_ ]?image)?$/i.test(name)) candidates.push(entry);
       }
+      // The first candidate that leads to an image wins; sixteen at most are tried.
       const seen = new Set();
       for (const candidate of candidates.slice(0, 16)) {
         if (!eligible()) return null;
@@ -69,14 +85,18 @@ var LibraryEPUBCover = class LibraryEPUBCover {
     finally { if (opened) zip.close(); }
   }
 
+  // An attribute that holds several words, as a list.
   _tokens(value) { return (value || "").trim().split(/\s+/).filter(Boolean); }
 
+  // The child elements of that name, whatever their prefix.
   _children(node, name) {
     return Array.from(node?.children || []).filter(child => child.localName === name);
   }
 
   // Resolve URI paths inside the archive, decoding once. A root escape, URL,
   // absolute path, backslash, control character, or malformed escape is invalid.
+  // base is the path of the file that holds the reference. Returns the path of
+  // the entry referred to, or null.
   _resolve(base, href) {
     if (typeof href !== "string" || href.length > 2048) return null;
     let path;
@@ -93,6 +113,9 @@ var LibraryEPUBCover = class LibraryEPUBCover {
     return parts.length ? parts.join("/") : null;
   }
 
+  // The bytes of one entry, or null: absent, a folder, empty, over `limit`, over
+  // what is left of the book's budget, or no longer wanted. The size the archive
+  // declares is charged to the budget before anything is read.
   async _read(zip, path, limit, eligible, budget) {
     if (!eligible() || !zip.hasEntry(path)) return null;
     const entry = zip.getEntry(path);
@@ -123,6 +146,8 @@ var LibraryEPUBCover = class LibraryEPUBCover {
     }
   }
 
+  // An XML document from bytes, or null when they are not well-formed XML.
+  // UTF-16 is recognised by its byte-order mark.
   _parse(bytes) {
     if (!bytes) return null;
     const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
@@ -137,10 +162,13 @@ var LibraryEPUBCover = class LibraryEPUBCover {
     return doc;
   }
 
+  // Read one entry and parse it as XML.
   async _xml(zip, path, eligible, budget) {
     return this._parse(await this._read(zip, path, this.maxXMLBytes, eligible, budget));
   }
 
+  // The type of an entry: the one declared when it is a type handled here,
+  // otherwise the one its extension suggests, or "".
   _mime(path, declared) {
     const mime = (declared || "").toLowerCase();
     if (mime === "image/jpg") return "image/jpeg";
@@ -152,6 +180,10 @@ var LibraryEPUBCover = class LibraryEPUBCover {
       xhtml: "application/xhtml+xml", html: "text/html", htm: "text/html" })[extension] || "";
   }
 
+  // The image a candidate leads to, as {bytes, mime}, or null. An ordinary image
+  // is returned as it is. An HTML or SVG page is searched for the image it
+  // wraps, three levels deep at most and each entry once. An SVG that draws
+  // the cover itself is returned only if it refers to nothing but itself.
   async _cover(zip, entry, byPath, eligible, budget, seen, depth) {
     if (depth > 3 || seen.has(entry.path) || !eligible()) return null;
     seen.add(entry.path);

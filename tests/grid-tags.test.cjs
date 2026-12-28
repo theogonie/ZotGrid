@@ -1,14 +1,18 @@
+// Dragging cards and the number keys of coloured tags (grid.js): both are handed to
+// Zotero's own item view, refused when the library cannot be edited, and kept from
+// items that are selected in Zotero without a card in the grid.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture() {
   const calls = { start: [], end: 0, keys: [], errors: [] };
   const zotero = { locked: false, DragDrop: {}, logError: error => calls.errors.push(error) };
   const scope = vm.createContext({ Zotero: zotero });
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "../grid.js"), "utf8"), scope);
+  for (const file of ["model.js", "grid.js"]) vm.runInContext(fs.readFileSync(path.join(__dirname, "../" + file), "utf8"), scope);
   const controller = Object.create(scope.LibraryIconView.prototype);
   const ids = [11, 22, 33];
   let selected = [11, 22];
@@ -25,7 +29,10 @@ function fixture() {
       event.dataTransfer.setData("application/x-native-file-flavor", "preserved");
     },
     onDragEnd() { calls.end++; },
-    handleKeyDown(event) { calls.keys.push(event); return false; }
+    handleKeyDown(event) { calls.keys.push({ event, selected: [...selected] }); return false; },
+    // What Zotero has selected, which may hold items without a card; and Zotero's own way to change it.
+    choose(chosen) { selected = [...chosen]; },
+    async selectItems(chosen) { selected = [...chosen]; }
   };
   controller.view = view;
   controller.window = { ZoteroPane: { itemsView: view } };
@@ -37,6 +44,7 @@ function fixture() {
     attributes: {},
     getAttribute(name) { return this.attributes[name]; },
     setAttribute(name, value) { this.attributes[name] = value; },
+    focus() {},
     getBoundingClientRect: () => ({ left: 20, top: 30, width: 150, height: 200 })
   }]));
   return { controller, view, calls, zotero };
@@ -123,7 +131,7 @@ test("top-row, numpad and layout-dependent colored-tag keys reach the native han
   for (const [code, key] of [["Digit1", "&"], ["Numpad2", "2"], ["Digit0", "0"], ["Digit9", "9"]]) {
     const keyEvent = event({ code, key });
     controller.keydown(keyEvent);
-    assert.equal(calls.keys.at(-1), keyEvent);
+    assert.equal(calls.keys.at(-1).event, keyEvent);
     assert.equal(keyEvent.defaultPrevented, true);
     assert.equal(keyEvent.stopped, true);
   }
@@ -154,4 +162,45 @@ test("unassigned native shortcuts may propagate, while read-only library keys ca
   assert.equal(controller.forwardTagShortcut(readonly), true);
   assert.equal(readonly.defaultPrevented, true);
   assert.equal(calls.keys.length, 0);
+});
+
+test("a tag key and a drag never reach an item selected in Zotero that the grid does not show", async () => {
+  // 44 is selected in Zotero's list and has no card: left out of the grid, or a child row.
+  const { controller, view, calls } = fixture();
+  view.choose([11, 44]);
+  const digit = event();
+  assert.equal(controller.forwardTagShortcut(digit), true);
+  assert.deepEqual([digit.defaultPrevented, digit.stopped, calls.keys.length], [true, true, 0],
+    "the key is taken, and not handed over while the hidden item is selected");
+  await flush();
+  assert.deepEqual(view.getSelectedItems(), [11]);
+  assert.deepEqual(calls.keys, [{ event: digit, selected: [11] }], "Zotero tags what the grid shows selected");
+  // A selected card is dragged: the drag would carry the hidden item, so it does not start.
+  view.choose([11, 44]);
+  const refused = event();
+  controller.startDrag(refused, 11);
+  assert.deepEqual([calls.start.length, refused.defaultPrevented], [0, true]);
+  await flush();
+  assert.deepEqual(view.getSelectedItems(), [11], "the selection is narrowed for the next drag");
+  const drag = event();
+  controller.startDrag(drag, 11);
+  assert.deepEqual([calls.start.length, drag.dataTransfer.data["zotero/item"]], [1, "11"]);
+  controller.endDrag();
+  // A card that is not selected is dragged alone, whatever else is selected: nothing to refuse.
+  view.choose([44]);
+  const alone = event();
+  controller.startDrag(alone, 22);
+  assert.deepEqual([calls.start.length, alone.dataTransfer.data["zotero/item"]], [2, "22"]);
+  controller.endDrag();
+  // Cmd-click adds a card to the selection: the hidden item does not stay in it.
+  view.choose([11, 44]);
+  await controller.select(22, { metaKey: true });
+  assert.deepEqual(view.getSelectedItems(), [11, 22]);
+  // Only hidden items selected: a tag key is taken and does nothing.
+  view.choose([44]);
+  const nothing = event();
+  assert.equal(controller.forwardTagShortcut(nothing), true);
+  await flush();
+  assert.equal(calls.keys.length, 1);
+  assert.deepEqual(calls.errors, []);
 });

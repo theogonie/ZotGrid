@@ -1,3 +1,6 @@
+// The Delete key in the grid (grid.js): the deletion is handed to Zotero for its
+// selection, once at a time, never for an item the grid does not show, and nothing stale
+// is touched when the view changes meanwhile.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -5,16 +8,19 @@ const path = require("node:path");
 const vm = require("node:vm");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture({ isMac = true, remove = false, operation } = {}) {
-  const calls = { deletion: [], focus: [], errors: [], refresh: 0 };
+// selection is what Zotero has selected: it may hold items the grid has no card for.
+// narrows: whether Zotero's list then selects what it is asked to.
+function fixture({ isMac = true, remove = false, operation, selection = [11, 22], narrows = true } = {}) {
+  const calls = { deletion: [], focus: [], errors: [], selections: [], refresh: 0 };
   const Zotero = { isMac, locked: false, logError: error => calls.errors.push(error) };
   const scope = vm.createContext({ Zotero });
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../grid.js"), "utf8"), scope);
   const grid = Object.create(scope.LibraryIconView.prototype);
-  let selected = [11, 22], visible = [11, 22, 33];
+  let selected = selection, visible = [11, 22, 33];
   const view = {
     onRefresh: {}, onSelect: {}, collectionTreeRow: { editable: true },
     getSortedItems: () => visible, getSelectedItems: () => selected,
+    async selectItems(ids) { calls.selections.push([...ids]); if (narrows) selected = [...ids]; },
   };
   const pane = { itemsView: view, async deleteSelectedItems(force) {
     calls.deletion.push({ force, ids: [...selected], context: this });
@@ -28,7 +34,8 @@ function fixture({ isMac = true, remove = false, operation } = {}) {
   grid.doc.activeElement = grid.viewport;
   grid.enabled = true;
   grid.items = visible.map(id => ({ id }));
-  grid.cards = new Map(visible.map(id => [id, { focus: options => calls.focus.push({ id, options }) }]));
+  grid.cards = new Map(visible.map(id => [id, { focus: options => calls.focus.push({ id, options }),
+    getAttribute() {}, setAttribute() {} }]));
   grid.focusID = 22;
   grid.anchor = 11;
   grid.refresh = () => { calls.refresh++; grid.items = visible.map(id => ({ id })); };
@@ -156,4 +163,30 @@ test("native deletion errors are reported and release the pending-operation guar
   assert.equal(grid.deleting, false);
   grid.forwardDeleteShortcut(key()); await flush();
   assert.equal(calls.deletion.length, 2);
+});
+
+test("Delete never reaches an item selected in Zotero that the grid does not show", async () => {
+  // 44 is selected in Zotero's list and has no card: left out of the grid, or a child row.
+  const mixed = fixture({ selection: [11, 44, 22] });
+  const event = key();
+  mixed.grid.keydown(event);
+  assert.equal(event.defaultPrevented, true);
+  await flush();
+  assert.deepEqual(mixed.calls.selections, [[11, 22]], "what the grid does not show leaves the selection first");
+  assert.deepEqual(mixed.calls.deletion.map(call => call.ids), [[11, 22]]);
+  assert.equal(mixed.grid.deleting, false);
+  // Nothing the grid shows is selected: the key is taken and nothing is deleted.
+  const hidden = fixture({ selection: [44] });
+  assert.equal(hidden.grid.forwardDeleteShortcut(key()), true);
+  await flush();
+  assert.deepEqual([hidden.calls.deletion, hidden.calls.selections], [[], []]);
+  // Zotero's list keeps the hidden item selected all the same: nothing is deleted.
+  const stubborn = fixture({ selection: [11, 44], narrows: false });
+  stubborn.grid.forwardDeleteShortcut(key());
+  await flush();
+  assert.deepEqual(stubborn.calls.deletion, []);
+  assert.equal(stubborn.grid.deleting, false);
+  stubborn.grid.forwardDeleteShortcut(key());
+  await flush();
+  assert.deepEqual(stubborn.calls.deletion, [], "nor at the next press");
 });

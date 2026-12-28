@@ -1,5 +1,15 @@
-/* Pure layout/selection helpers, shared with the dependency-free tests. */
+/* Pure layout/selection helpers, shared with the dependency-free tests.
+   Nothing here touches Zotero or the document: grid.js gives sizes, positions
+   and plain values, and gets back where the cards go, which card a key or a
+   click leads to, and how the choices kept in preferences are read and
+   written. Also loaded into the settings page (prefs-pane.js).
+   A "layout" is what layout() or wall() returns. The grid of equal cells has
+   columns, cellWidth and rowHeight; the wall of images has rows of unequal
+   cards instead. The functions that take a layout accept either. */
 var LibraryGridModel = {
+  // The items that get a card: no annotation, and no child (an attachment or a
+  // note) whose parent is in the list too, since an expanded row of Zotero's
+  // list belongs to its parent's card. A child listed alone keeps its own card.
   topLevel(items) {
     let ids = new Set(items.map(item => item.id));
     return items.filter(item => item.id && !item.isAnnotation?.()
@@ -8,6 +18,8 @@ var LibraryGridModel = {
   // Thumbnail cell width in CSS pixels. Previews are rendered up to 800 px, so
   // the largest cell remains sharp on a 2x display.
   minSize: 80, maxSize: 400, defaultSize: 172,
+  // A usable cell width: the default for anything but a positive number,
+  // otherwise the value brought within the bounds.
   clampSize(value) {
     value = Number(value);
     if (!Number.isFinite(value) || value <= 0) value = this.defaultSize;
@@ -17,11 +29,20 @@ var LibraryGridModel = {
   // visual steps at every size. Gecko reports a macOS pinch as ctrl+wheel in
   // pixel mode with deltaY = -100 per unit of magnification, already in log
   // space; a held modifier with ordinary scrolling moves much farther per event.
+  // deltaY and deltaMode are those of the wheel event (pixels, lines or pages);
+  // pinch says that Ctrl came with the event, as it does for a trackpad pinch.
+  // Returns the factor to multiply the size by, between about 0.74 and 1.35.
   zoomFactor(deltaY, deltaMode, pinch) {
     let pixels = deltaMode === 1 ? deltaY * 20 : deltaMode === 2 ? deltaY * 400 : deltaY;
     let step = -pixels * (pinch && deltaMode === 0 ? 0.01 : 0.003);
     return Math.exp(Math.max(-0.3, Math.min(0.3, step)));
   },
+  // The grid of equal cells: count cards in a viewport `width` wide and `height`
+  // tall, scrolled to scrollTop, with cells of `size`. captions says whether
+  // titles are shown, lines how many lines follow the title. Returns the
+  // geometry (columns, cellWidth, rowHeight, gap, padding, left), the height of
+  // the whole canvas, and start and end: the cards to mount, which are the rows
+  // in view and two more on each side.
   layout(count, width, size, scrollTop, height, captions = true, lines = 1) {
     // Without captions each card is a bare square cell in a tighter grid.
     let gap = captions ? 16 : 12, padding = captions ? 20 : 16;
@@ -40,10 +61,18 @@ var LibraryGridModel = {
       start: Math.min(count, first * columns), end: Math.min(count, last * columns),
       height: rows * rowHeight + padding * 2 };
   },
+  // What to remember before a layout changes, so that the same card is at the
+  // top of the viewport afterwards: the first card of the first row in view
+  // (index), and where that row is relative to the top of the viewport (offset,
+  // negative when it is partly scrolled out). restoreAnchor() turns it back into
+  // a scroll position. Null without a layout or without cards, and for a wall
+  // that has no rows: one laid out while the place was empty, and asked about
+  // items that came since, before it was laid out again.
   captureAnchor(layout, scrollTop, count) {
     if (!layout || !count) return null;
     if (layout.rows) {
       let found = layout.rows[this.rowAt(layout, scrollTop)];
+      if (!found) return null;
       // A row whose images are above the viewport, with only its gap showing, is gone.
       if (found.top + found.height <= scrollTop && found.end < count) found = layout.rows[this.rowAt(layout, scrollTop) + 1] || found;
       return { index: found.start, offset: found.top - scrollTop };
@@ -60,10 +89,13 @@ var LibraryGridModel = {
   // Anchor the point under the pointer: the card there, and how far down its
   // row the pointer is. Zooming then keeps that row under the pointer instead of
   // pinning the top of the viewport.
+  // x and y are relative to the viewport. fraction is how far down its row the
+  // point is, from 0 to 1.
   captureAnchorAt(layout, scrollTop, count, x, y) {
     if (!layout || !count) return null;
     if (layout.rows) {
       let found = layout.rows[this.rowAt(layout, scrollTop + y)];
+      if (!found) return null;
       let fraction = Math.max(0, Math.min(1, (scrollTop + y - found.top) / (found.height + layout.gap)));
       return { index: this.at(layout, x, scrollTop + y, count), fraction,
         offset: found.top + fraction * (found.height + layout.gap) - scrollTop };
@@ -78,6 +110,8 @@ var LibraryGridModel = {
     // Outside the rows the anchored point is clamped, so record where it really is.
     return { index, fraction, offset: layout.padding + (row + fraction) * layout.rowHeight - scrollTop };
   },
+  // The scroll position that puts an anchored card back where it was, in a new
+  // layout, kept within what can be scrolled.
   restoreAnchor(anchor, layout, viewportHeight) {
     if (!anchor) return 0;
     if (layout.rows) {
@@ -103,10 +137,16 @@ var LibraryGridModel = {
   // Cut the previews into rows. Each row is closed where its height comes
   // closest to the size asked for, then stretched or shrunk to the full width;
   // the last row keeps that size and stays to the left.
+  // ratios holds the width over height of each card. Returns the rows, each as
+  // {start, end, top, height} (cards start to end, end excluded), with what
+  // wall() and rowBoxes() need. A row may be up to 1.6 times as tall as asked
+  // for; one that would be taller is left short of the right edge instead.
   wallRows(ratios, width, size) {
     let gap = 4, padding = 4;
     let available = Math.max(64, width - padding * 2);
     let rows = [], top = padding, start = 0, sum = 0;
+    // Close the row that runs from start to end. total is the sum of its ratios:
+    // the height is the one at which they fill the width, within the limits.
     let close = (end, total, last) => {
       let fit = (available - gap * (end - start - 1)) / total;
       let height = Math.max(24, Math.min(last ? Math.min(size, fit) : fit, size * 1.6));
@@ -117,6 +157,8 @@ var LibraryGridModel = {
     };
     for (let index = 0; index < ratios.length; index++) {
       let ratio = ratios[index], held = index - start;
+      // At the size asked for, this card would overflow the row: close the row
+      // before it or after it, whichever leaves the height nearer to that size.
       if (held && (sum + ratio) * size + gap * held >= available) {
         let withIt = (available - gap * held) / (sum + ratio);
         let without = (available - gap * (held - 1)) / sum;
@@ -131,6 +173,8 @@ var LibraryGridModel = {
     return { rows, ratios, gap, padding, available, size, height: rows.length ? top - gap + padding : padding * 2 };
   },
   // The part of a wall to draw: the rows in view and two rows' worth around them.
+  // shape is what wallRows() returned. The result is a layout marked `wall`,
+  // with start and end as in layout().
   wall(shape, scrollTop, height) {
     let rows = shape.rows, margin = 2 * (shape.size + shape.gap);
     let layout = { ...shape, wall: true, start: 0, end: 0, columns: 1 };
@@ -142,7 +186,8 @@ var LibraryGridModel = {
     layout.columns = Math.max(1, Math.round(shape.ratios.length / rows.length));
     return layout;
   },
-  // The row a height falls in, the nearest one outside them; the row of a card.
+  // The row of a wall that a height falls in (a row owns the gap beneath it),
+  // or the nearest row for a height outside them all. Found by bisection.
   rowAt(layout, y) {
     let rows = layout.rows, low = 0, high = rows.length - 1;
     while (low < high) {
@@ -152,6 +197,7 @@ var LibraryGridModel = {
     }
     return low;
   },
+  // The row a card is in, in the grid or in the wall.
   rowOf(layout, index) {
     if (!layout.rows) return Math.floor(index / layout.columns);
     let rows = layout.rows, low = 0, high = rows.length - 1;
@@ -162,7 +208,9 @@ var LibraryGridModel = {
     }
     return low;
   },
-  // Whole pixels, so that neighbours never leave a seam or overlap.
+  // Where each card of a wall's row is, from left to right: [{x, width}],
+  // computed once and kept on the row. Whole pixels, so that neighbours never
+  // leave a seam or overlap; the last card of a full row ends at the right edge.
   rowBoxes(layout, row) {
     if (row.boxes) return row.boxes;
     let boxes = [], x = layout.padding;
@@ -190,7 +238,7 @@ var LibraryGridModel = {
     return { x: layout.left + (index % layout.columns) * (layout.cellWidth + layout.gap), y: top,
       width: layout.cellWidth, height: layout.rowHeight - layout.gap, top, span: layout.rowHeight };
   },
-  // The card nearest to a point of the canvas.
+  // The index of the card nearest to a point of the canvas, or -1 without cards.
   at(layout, x, y, count) {
     if (!count) return -1;
     if (!layout.rows) {
@@ -200,7 +248,10 @@ var LibraryGridModel = {
         Math.floor((x - layout.left) / (layout.cellWidth + layout.gap))));
       return Math.min(count - 1, row * layout.columns + column);
     }
-    let row = layout.rows[this.rowAt(layout, y)], boxes = this.rowBoxes(layout, row);
+    let row = layout.rows[this.rowAt(layout, y)];
+    // A wall without rows holds no card, whatever the count says.
+    if (!row) return -1;
+    let boxes = this.rowBoxes(layout, row);
     let best = 0, distance = Infinity;
     boxes.forEach((box, offset) => {
       let gap = x < box.x ? box.x - x : x > box.x + box.width ? x - box.x - box.width : 0;
@@ -211,6 +262,9 @@ var LibraryGridModel = {
   // The card an arrow key or a page key leads to. Up and down keep the column
   // in the grid, and in the wall go to the card above or below the middle of
   // this one.
+  // index is the current card, or -1 for none (the answer is then the first
+  // card, or the last for End); key is the name of the key, and viewportHeight
+  // what a page key moves by. Returns an index, or -1 without cards.
   move(layout, index, key, count, viewportHeight = 0) {
     if (!count) return -1;
     let last = count - 1;
@@ -221,6 +275,8 @@ var LibraryGridModel = {
     if (key === "End") return last;
     let direction = key === "ArrowDown" || key === "PageDown" ? 1 : -1;
     let paging = key === "PageDown" || key === "PageUp";
+    // A wall without rows has no card above or below: stay.
+    if (layout.rows && !layout.rows.length) return index;
     let here = this.rect(layout, index);
     if (!layout.rows) {
       let rows = paging ? Math.max(1, Math.floor(viewportHeight / layout.rowHeight)) : 1;
@@ -245,7 +301,8 @@ var LibraryGridModel = {
     }
     return this.at(layout, here.x + here.width / 2, layout.rows[target].top, count);
   },
-  // The cards a rectangle drawn on the canvas touches, in order.
+  // The cards a rectangle drawn on the canvas touches, as indexes in order.
+  // box is {left, top, right, bottom}, its corners given in any order.
   within(layout, box, count) {
     let left = Math.min(box.left, box.right), right = Math.max(box.left, box.right);
     let top = Math.min(box.top, box.bottom), bottom = Math.max(box.top, box.bottom);
@@ -255,9 +312,10 @@ var LibraryGridModel = {
       let first = this.rowAt(layout, top), end = this.rowAt(layout, bottom);
       for (let number = first; number <= end; number++) {
         let row = layout.rows[number];
-        if (row.top > bottom || row.top + row.height < top) continue;
+        if (!row || row.top > bottom || row.top + row.height < top) continue;
+        // Never a card past the count: the wall may have been laid out for a longer list.
         this.rowBoxes(layout, row).forEach((cell, offset) => {
-          if (cell.x <= right && cell.x + cell.width >= left) found.push(row.start + offset);
+          if (cell.x <= right && cell.x + cell.width >= left && row.start + offset < count) found.push(row.start + offset);
         });
       }
       return found;
@@ -281,13 +339,17 @@ var LibraryGridModel = {
   // Author and year share a line; the publication and the tags have their own.
   captionFields: ["creator", "year", "publication", "tags"],
   defaultCaptionFields: "creator,year",
+  // The fields named in the preference, a comma-separated list, in the fixed
+  // order above. Unknown names are dropped; no preference at all is the default.
   parseFields(text) {
     let wanted = String(text ?? this.defaultCaptionFields).split(",").map(part => part.trim());
     return this.captionFields.filter(field => wanted.includes(field));
   },
+  // The same list with one field switched on or off.
   withField(fields, field, shown) {
     return this.captionFields.filter(name => name === field ? shown : fields.includes(name));
   },
+  // How many lines the fields take under the title.
   captionLineCount(fields) {
     return (fields.includes("creator") || fields.includes("year") ? 1 : 0)
       + (fields.includes("publication") ? 1 : 0) + (fields.includes("tags") ? 1 : 0);
@@ -312,6 +374,7 @@ var LibraryGridModel = {
   },
   // The first title that starts with what was typed. The same letter typed
   // again and again goes through the titles that start with it, after `from`.
+  // Returns an index into titles, or -1.
   typeAhead(titles, typed, from = -1) {
     let prefix = this.typeKey(typed);
     if (!prefix) return -1;
@@ -329,8 +392,9 @@ var LibraryGridModel = {
 
   // ---- Choices kept as JSON in a preference ----
 
-  // {"key": value}: only the values a test accepts, and at most `limit` of them,
-  // the most recently set last.
+  // A preference read as {"key": value}, keeping only the values the test
+  // accepts; text that cannot be read gives an empty map. Entries stay in the
+  // order they were set, the most recent last, which withEntry() relies on.
   parseMap(text, accept = () => true) {
     let map = {};
     try {
@@ -345,6 +409,9 @@ var LibraryGridModel = {
   // A preference is no place for a long text: Zotero's engine warns past 4 KiB.
   // The oldest entries are dropped until the JSON fits well within that.
   maxMapBytes: 3600,
+  // A copy of the map with key set to value, or removed when value is null or
+  // undefined. The key goes to the end, as the most recent. `bytes` is counted
+  // in characters of the JSON, which are bytes for the keys used here.
   withEntry(map, key, value, bytes = this.maxMapBytes) {
     let next = { ...map };
     delete next[key];
@@ -365,6 +432,7 @@ var LibraryGridModel = {
   // ---- ISBN ----
 
   // The first valid ISBN of a field as 13 digits, or "": the check digit is verified.
+  // An ISBN of ten digits is given in its 978 form.
   isbn(text) {
     for (let candidate of String(text || "").toUpperCase().match(/(?:97[89][\s-]?)?(?:\d[\s-]?){9}[\dX]/g) || []) {
       let digits = candidate.replace(/[\s-]/g, "");
@@ -385,6 +453,10 @@ var LibraryGridModel = {
     return "";
   },
 
+  // The selection after a click on `target`. ids is the order of the grid,
+  // selected the selection before the click, anchor the card a Shift-click
+  // extends from. toggle (Cmd or Ctrl) adds or removes the target and keeps the
+  // rest; range (Shift) selects from the anchor to the target. Returns the ids.
   selection(ids, selected, target, anchor, toggle, range) {
     let result = new Set(toggle ? selected : []);
     if (range && ids.includes(anchor)) {
@@ -424,6 +496,7 @@ var LibraryGridModel = {
     catch (_) {}
     return pages;
   },
+  // The same map with a page chosen for an attachment; page one removes the entry.
   withPage(pages, key, page) {
     page = this.clampPage(page);
     return this.withEntry(pages, key, page > 1 ? page : null);
@@ -432,6 +505,8 @@ var LibraryGridModel = {
   // order, then common fields the list can sort by while their column is hidden,
   // and the field currently in use.
   commonSortFields: ["title", "firstCreator", "date", "dateAdded", "dateModified", "itemType"],
+  // columns are those of Zotero's list, each with a dataKey and perhaps hidden
+  // or disabled; current is the field the list is sorted by. Returns dataKeys.
   sortFields(columns, current) {
     columns = (columns || []).filter(column => column?.dataKey && !column.disabled);
     let keys = columns.filter(column => !column.hidden).map(column => column.dataKey);
@@ -480,4 +555,5 @@ var LibraryGridModel = {
       damaged: "reasonDamaged", noCover: "reasonNoCover", failed: "reasonFailed" }[reason] || "noPreview";
   }
 };
+// For the tests, which load this file in Node.
 if (typeof module !== "undefined") module.exports = LibraryGridModel;

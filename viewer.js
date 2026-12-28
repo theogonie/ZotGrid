@@ -1,13 +1,21 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* A closer look at one item, drawn over the grid: the space bar opens and
-   closes it, the arrows go from item to item and through the pages of a PDF. */
+   closes it, the arrows go from item to item and through the pages of a PDF.
+   grid.js creates it the first time it is needed, with the grid as its only
+   argument: it uses the grid's elements, texts, list of items and preview
+   engine (thumbnails.js). While it is open, it keeps the keyboard. */
 var LibraryViewer = class {
+  // Nothing is added to the window until the viewer is first shown.
   constructor(grid) {
     this.grid = grid;
     this.open = false;
+    // Counts the draws: an answer that comes for an earlier draw is dropped.
     this.token = 0;
   }
 
+  // Create the elements, once: a stage for the image or the text, and a bar
+  // with the title, a line of details and the keys. They go over the grid,
+  // inside its root element.
   build() {
     let grid = this.grid;
     this.root = grid.el("div", { id: "ziv-viewer", tabindex: "-1", role: "dialog", "aria-modal": "true",
@@ -28,6 +36,7 @@ var LibraryViewer = class {
     this.root.addEventListener("click", this.onClick);
   }
 
+  // Open on an item. Returns the promise of draw().
   show(item) {
     if (!this.root) this.build();
     this.open = true;
@@ -39,6 +48,8 @@ var LibraryViewer = class {
     return this.draw();
   }
 
+  // Write the title and the line under it: creator, year, the page of a PDF,
+  // where an online cover comes from, and the place of the item in the grid.
   describe() {
     let grid = this.grid, item = this.item;
     let index = grid.items.findIndex(candidate => candidate.id === item.id);
@@ -51,6 +62,9 @@ var LibraryViewer = class {
       index >= 0 ? grid.t("viewerPosition", index + 1, grid.items.length) : ""].filter(Boolean).join(" · ");
   }
 
+  // Show the current item: the text of a note, or the item's preview drawn again
+  // at the size of the stage, or what the item is and why it has no preview.
+  // A draw started later takes over: the engine abandons the earlier request.
   async draw() {
     let grid = this.grid, item = this.item, token = ++this.token;
     this.online = false;
@@ -67,11 +81,13 @@ var LibraryViewer = class {
       this.stage.replaceChildren(grid.el("img", { src: held.src, alt: "", class: "ziv-viewer-pending", draggable: "false" }));
     }
     else if (!held) this.stage.replaceChildren(grid.el("div", { class: "ziv-viewer-none" }, grid.t("loading")));
+    // The longest side of the stage in pixels of the screen, from 800 to 2400.
     let scale = Number(grid.window.devicePixelRatio) || 1;
     let size = Math.max(800, Math.min(2400, Math.round(Math.max(this.stage.clientWidth, this.stage.clientHeight) * scale)));
     let result = null;
     try { result = await grid.engine.large(item, { page: this.page, size }); }
     catch (error) { Zotero.debug("ZotGrid closer look: " + error.message); }
+    // Another item or page was asked for meanwhile, or the viewer was closed.
     if (token !== this.token || !this.open) return;
     if (result?.src) {
       let image = grid.el("img", { src: result.src, alt: "", width: result.width, height: result.height,
@@ -80,6 +96,7 @@ var LibraryViewer = class {
       if (token !== this.token || !this.open) return;
       this.page = result.page || 1;
       this.pages = result.pages || null;
+      // A picture that comes from no attachment is a cover from Open Library.
       this.online = !result.attachmentID;
       this.stage.replaceChildren(image);
     }
@@ -113,6 +130,8 @@ var LibraryViewer = class {
     this.draw();
   }
 
+  // Another page of the same PDF, kept within the document. Nothing happens for
+  // a single page, or while the number of pages is not known.
   turn(page) {
     if (!(this.pages > 1)) return;
     page = Math.max(1, Math.min(this.pages, page));
@@ -121,6 +140,10 @@ var LibraryViewer = class {
     this.draw();
   }
 
+  // A key pressed while the viewer is open: called by its own listener, and by
+  // the grid when the key reached the grid instead. The keys that mean something
+  // here are consumed, and so are Tab and plain characters, which the grid
+  // underneath would otherwise act on.
   keydown(event) {
     // Shortcuts of the application keep working.
     if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -143,6 +166,8 @@ var LibraryViewer = class {
     event.stopPropagation();
   }
 
+  // Hide the viewer, drop what it shows, and give the keyboard back to the
+  // selected card.
   close() {
     if (!this.open) return;
     this.open = false;
@@ -156,6 +181,7 @@ var LibraryViewer = class {
     else grid.viewport.focus({ preventScroll: true });
   }
 
+  // Remove the viewer for good, when the grid is destroyed.
   destroy() {
     this.open = false;
     this.token++;
@@ -165,4 +191,5 @@ var LibraryViewer = class {
     this.root = null;
   }
 };
+// For the tests, which load this file in Node.
 if (typeof module !== "undefined") module.exports = LibraryViewer;

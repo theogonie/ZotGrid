@@ -1,26 +1,56 @@
+/* The grid itself: one LibraryIconView for each library pane (a main window in
+   Zotero 10, each library tab in Zotero 11), created by bootstrap.js and kept
+   in window.ZoteroIconViews. Several grids can therefore be alive at once:
+   what one stores in a preference, the others follow (see "Choices stored by
+   another grid"). It lays its own elements
+   over Zotero's list of items, which stays in place, hidden; it draws one card
+   for each item of that list; and it hands every action back to Zotero.
+   Selecting, opening, deleting, tagging, dragging and dropping all go through
+   Zotero's own item view, so that the list and the grid never disagree.
+   It uses model.js for geometry and for the choices kept in preferences,
+   strings.js for its texts, thumbnails.js for previews (the "engine"),
+   viewer.js for the closer look, covers.js and snapshot.js for covers from
+   Open Library and for saved web pages.
+   Much of this file depends on Zotero's interface as it is today: the ids of
+   its elements, methods of ZoteroPane and of its item view, some of them
+   private. Each such place says so, and tests what it can before using it. */
 var LibraryIconView = class {
-  constructor(window, rootURI, version = "0") {
+  // window is a main window of Zotero, rootURI the address of the package,
+  // version the one of the plugin. Nothing is added to the window here: init()
+  // does that.
+  // libraryView: in Zotero 11, the library view (one for each library tab) this
+  // grid belongs to; null in Zotero 10, whose window has a single library pane.
+  constructor(window, rootURI, version = "0", libraryView = null) {
     this.window = window;
     this.doc = window.document;
+    this.libraryView = libraryView || null;
     this.rootURI = rootURI;
     this.version = version;
+    // The items shown, in the order of Zotero's list.
     this.items = [];
+    // The mounted cards by item ID, and a few unmounted ones kept for reuse.
     this.cards = new Map();
     this.detachedCards = new Map();
     // Cards are virtualized independently of their image requests. Keeping the
     // same <img> avoids starting a new file load every time a card is recreated.
     this.previewImages = new Map();
+    // Images still being decoded, by item ID, and the total length of the data
+    // URLs held, which is bounded.
     this.previewLoads = new Map();
     this.previewSourceBytes = 0;
     this.maxPreviewImages = 2000;
     this.maxPreviewSourceBytes = 12 * 1024 * 1024;
+    // The images whose decoded pixels Gecko is asked to keep, within a budget.
     this.lockedPreviewImages = new Map();
     this.lockedPreviewBytes = 0;
     this.maxLockedPreviewBytes = 512 * 1024 * 1024;
+    // Raised whenever every card must ask for its preview again.
     this.previewEpoch = 0;
     this.renderFrame = null;
     this.pendingAnchor = null;
+    // One function for each listener added by listen(), to remove them all.
     this.disposers = [];
+    // The settings, read once here; applyPrefs() follows the changes made later.
     this.enabled = Zotero.Prefs.get("libraryIconView.enabled") !== false;
     this.captions = Zotero.Prefs.get("libraryIconView.showTitles") !== false;
     this.size = Math.round(LibraryGridModel.clampSize(Zotero.Prefs.get("libraryIconView.size")));
@@ -48,6 +78,7 @@ var LibraryIconView = class {
     this.missing = new Set();
     this.previewable = new Map();
     this.hidden = 0;
+    // Whether this build of Zotero can write WebP; otherwise the cache is in PNG.
     let webp = false;
     try {
       let canvas = this.doc.createElementNS("http://www.w3.org/1999/xhtml", "canvas");
@@ -66,6 +97,10 @@ var LibraryIconView = class {
     }
     catch (error) { Zotero.logError(error); }
     this.onlineCovers = Zotero.Prefs.get("libraryIconView.onlineCovers") === true;
+    // The preview engine of this window. Through these functions it asks back
+    // for what only the grid knows: the page and the file chosen for an item, a
+    // cover found online, how long the person has been away; and it announces
+    // each preview, whose shape the wall of images needs.
     this.engine = new LibraryThumbnails({ Zotero, window, rootURI, maxDiskEntries: this.cacheLimit,
       pageOf: attachment => this.pages[this.pageKey(attachment)],
       fileOf: item => this.chosenFile(item),
@@ -86,11 +121,14 @@ var LibraryIconView = class {
     catch (_) { return 0; }
   }
 
+  // The text of a key of strings.js, in Zotero's language.
   t(key, ...values) {
     this.strings ||= LibraryIconStrings.for(Zotero.locale);
     return this.strings(key, ...values);
   }
 
+  // A new HTML element with its attributes and, if given, its text. Zotero's
+  // window is a XUL document: an HTML element must be asked for by namespace.
   el(tag, attrs = {}, text) {
     let el = this.doc.createElementNS("http://www.w3.org/1999/xhtml", tag);
     for (let [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
@@ -98,37 +136,69 @@ var LibraryIconView = class {
     return el;
   }
 
+  // An element of Zotero's library pane. In Zotero 11 every library tab has its own, under the
+  // same names: the view of this grid is asked for it.
+  part(id) {
+    return typeof this.libraryView?.getElement === "function" ? this.libraryView.getElement(id)
+      : this.doc.getElementById(id);
+  }
+
+  // Zotero's own list of the items shown in this library.
+  zoteroItems() {
+    return this.libraryView ? this.libraryView.itemsView : this.window.ZoteroPane?.itemsView;
+  }
+
+  // A new XUL element, for menus and their entries.
   xul(tag, attrs = {}) {
     let el = this.doc.createXULElement(tag);
     for (let [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
     return el;
   }
 
+  // Call back after a delay. Returns the timer, or null in a window without
+  // timers, as the tests have.
   after(delay, callback) {
     return typeof this.window.setTimeout === "function" ? this.window.setTimeout(callback, delay) : null;
   }
 
+  // Add a listener that destroy() will remove.
   listen(el, event, listener, options) {
     el.addEventListener(event, listener, options);
     this.disposers.push(() => el.removeEventListener(event, listener, options));
   }
 
+  // Build the grid in the window and start following Zotero. Called once by
+  // bootstrap.js, when the interface of the window is ready. Throws if the
+  // elements of Zotero it is built around are not found, or if Zotero refuses
+  // one of the notifications asked for; bootstrap.js then calls destroy(), which
+  // removes whatever was added.
   async init() {
-    this.pane = this.doc.getElementById("zotero-items-pane");
-    this.tree = this.doc.getElementById("zotero-items-tree");
-    let toolbar = this.doc.getElementById("zotero-items-toolbar");
+    // Zotero's items pane, the list inside it and the toolbar above it, by the
+    // ids Zotero gives them. The grid covers the pane; the list is hidden, never
+    // removed.
+    this.pane = this.part("zotero-items-pane");
+    this.tree = this.part("zotero-items-tree");
+    let toolbar = this.part("zotero-items-toolbar");
     if (!this.pane || !this.tree || !toolbar) throw new Error("Library Icon View: library pane unavailable");
+    // What is changed on Zotero's own elements is noted, and put back by destroy().
     this.originalPosition = this.pane.style.position;
     this.originalVisibility = this.tree.style.visibility;
     this.originalAria = this.tree.getAttribute("aria-hidden");
+    // From here on destroy() has something to put back; before, it must write
+    // nothing on Zotero's elements.
+    this.recorded = true;
     this.pane.style.position = "relative";
     // Gecko retains stylesheet contents across add-on hot upgrades at the same
     // XPI URL. A release-specific URL makes the new toolbar geometry immediate.
     this.style = this.el("link", { rel: "stylesheet", href: this.rootURI + "grid.css?v=" + encodeURIComponent(this.version) });
     this.doc.documentElement.append(this.style);
+    // The button for list or grid, in Zotero's toolbar, before its flexible
+    // space (at the end if it has none).
     this.button = this.el("button", { id: "ziv-toggle", type: "button", "aria-controls": "ziv-root" });
     toolbar.insertBefore(this.button, toolbar.querySelector("spacer"));
     this.listen(this.button, "click", () => this.toggle());
+    // The grid's own elements: a toolbar (count, sort, titles, options, size),
+    // the scrolling viewport with the canvas that holds the cards, a line of help.
     this.root = this.el("section", { id: "ziv-root", "aria-label": this.t("rootLabel") });
     let header = this.el("div", { class: "ziv-header" });
     this.count = this.el("span", { id: "ziv-count", "aria-live": "polite" });
@@ -143,7 +213,9 @@ var LibraryIconView = class {
       ["path", { d: "M4 15h12M4 17.5h7" }]]));
     this.listen(this.captionButton, "click", () => this.setCaptions(!this.captions));
     let zoom = this.el("label", { class: "ziv-zoom" });
-    zoom.title = this.t("zoomTitle");
+    // The key held to zoom and to select several, as each keyboard names it.
+    let accel = Zotero.isMac ? "⌘" : "Ctrl";
+    zoom.title = this.t("zoomTitle", accel);
     let slider = this.slider = this.el("input", { type: "range", min: LibraryGridModel.minSize,
       max: LibraryGridModel.maxSize, value: this.size, "aria-label": this.t("sizeLabel") });
     // Small and large four-cell grids flank the slider in place of a text label.
@@ -163,7 +235,7 @@ var LibraryIconView = class {
     this.viewport = this.el("div", { id: "ziv-viewport", tabindex: "0", role: "listbox", "aria-label": this.t("itemsLabel"), "aria-multiselectable": "true" });
     this.canvas = this.el("div", { id: "ziv-cards" });
     this.viewport.append(this.canvas);
-    this.root.append(header, this.viewport, this.el("div", { class: "ziv-help" }, this.t("help")));
+    this.root.append(header, this.viewport, this.el("div", { class: "ziv-help" }, this.t("help", accel)));
     this.pane.append(this.root);
     this.buildMenus();
     this.listen(this.viewport, "scroll", () => this.scheduleRender(), { passive: true });
@@ -180,40 +252,44 @@ var LibraryIconView = class {
     this.listen(this.root, "dragover", event => this.onFileDragOver(event));
     this.listen(this.root, "drop", event => this.onFileDrop(event));
     this.listen(this.root, "dragleave", event => this.onFileDragLeave(event));
+    // A change of width moves every card: the one at the top stays in place.
     this.resize = new this.window.ResizeObserver(() => this.scheduleRender({ preserveAnchor: true, animate: true }));
     this.resize.observe(this.viewport);
+    // Zotero's item view says when its rows and when its selection change.
     this.onRefresh = () => { this.syncMode(); this.scheduleRefresh(); };
     this.onSelect = () => this.syncSelection();
     this.bindView();
+    // Zotero's notifier says when items, collections and searches change. The
+    // list is then read again a moment later, once for a burst of notifications.
+    // Whatever goes wrong while a change to items is noted, the list is read
+    // again: an error there must not leave the grid on a list that is no longer
+    // Zotero's.
     this.observerID = Zotero.Notifier.registerObserver({ notify: (event, type, ids) => {
-      if (type === "item") {
-        // What an item can preview may have changed: ask again.
-        this.previewable.clear();
-        for (let id of ids || []) {
-          this.missing.delete(Number(id));
-          let parent = event === "delete" ? null : Zotero.Items.get(id)?.parentItemID;
-          if (parent) this.missing.delete(parent);
-        }
-        // Metadata and last-read changes do not change a PDF's first page.
-        // File changes are detected by the renderer's source fingerprint.
-        if (event === "delete") for (let id of ids || []) {
-          this.engine.invalidate(id);
-          this.invalidatePreview(id);
-        }
-        if (ids?.length && ids.every(id => Zotero.Items.get(id)?.isAnnotation?.())) return;
-      }
-      this.scheduleRefresh(true);
+      let unseen = false;
+      try { unseen = type === "item" && this.noteItemChange(event, ids); }
+      catch (error) { Zotero.logError(error); }
+      if (!unseen) this.scheduleRefresh(true);
     } }, ["item", "collection-item", "collection", "search", "itemtree"], "libraryIconView", 100);
     // Refresh listeners cover filters; a lightweight fallback covers sort/expand and view replacement.
     this.interval = this.window.setInterval(() => {
       if (this.enabled && this.root.getClientRects().length) this.pollView();
       else { this.bindView(); this.syncMode(); }
     }, 1200);
+    // The limit of the cache can be changed in the settings while Zotero runs.
     this.cacheLimitObserver = Zotero.Prefs.registerObserver?.("libraryIconView.cacheLimit", () => this.applyCacheLimit());
     // The settings pane writes preferences; the grid follows them at once.
     this.prefObservers = ["captionFields", "wall", "hideNoPreview", "perCollection", "onlineCovers", "prepare",
       "showTitles", "snapshots"]
       .map(name => Zotero.Prefs.registerObserver?.("libraryIconView." + name, () => this.applyPrefs()));
+    // So do the other grids: each library tab and each window has one, and all of
+    // them keep their choices in the same preferences. What one grid stores, the
+    // others take at once, without writing it back.
+    for (let [name, follow] of [["size", () => this.followSize()], ["enabled", () => this.followMode()],
+      ["viewModes", () => this.followMode()], ["previewPages", () => this.followChoices()],
+      ["previewFiles", () => this.followChoices()], ["shortcutKey", () => this.followShortcut()]]) {
+      this.prefObservers.push(Zotero.Prefs.registerObserver?.("libraryIconView." + name, follow));
+    }
+    // The first display: the view Zotero shows now, in the mode kept for it.
     this.loadRatios();
     this.bindView();
     this.syncMode();
@@ -222,8 +298,39 @@ var LibraryIconView = class {
     this.refresh();
   }
 
+  // Zotero announces a change to items (event is "add", "modify", "delete"…):
+  // forget what was known of them that may no longer hold. Returns true when
+  // only annotations changed: they have no card, and nothing is read again.
+  noteItemChange(event, ids) {
+    // Zotero.Items.get throws for an item that is announced before it is
+    // loaded: such an item is simply not known here yet.
+    let known = id => {
+      try { return Zotero.Items.get(id); }
+      catch (_) { return null; }
+    };
+    // What an item can preview may have changed: ask again.
+    this.previewable.clear();
+    for (let id of ids || []) {
+      this.missing.delete(Number(id));
+      let parent = event === "delete" ? null : known(id)?.parentItemID;
+      if (parent) this.missing.delete(parent);
+    }
+    // Metadata and last-read changes do not change a PDF's first page.
+    // File changes are detected by the renderer's source fingerprint.
+    if (event === "delete") for (let id of ids || []) {
+      this.engine.invalidate(id);
+      this.invalidatePreview(id);
+    }
+    // Annotations have no card: a change to them alone changes nothing here.
+    return !!ids?.length && ids.every(id => known(id)?.isAnnotation?.());
+  }
+
   // ---- Settings that can change while Zotero runs ----
 
+  // Follow the settings. Called by the observers of the preferences, and by the
+  // setters below once they have written one. A change in the shape of cards
+  // lays them out again around the same card; a change in what counts as a
+  // preview asks about every item again.
   applyPrefs() {
     if (this.dead) return;
     let fields = LibraryGridModel.parseFields(Zotero.Prefs.get("libraryIconView.captionFields"));
@@ -263,11 +370,73 @@ var LibraryIconView = class {
     else this.startPreparing();
   }
 
+  // ---- Choices stored by another grid ----
+
+  // The four methods below are called when a preference this grid also writes
+  // has changed: by another grid, or by this one, in which case nothing differs
+  // and nothing is done. None of them writes a preference.
+
+  // The size of cells: the same card stays at the top, as when the slider moves.
+  followSize() {
+    // A change of this grid's own that is not stored yet wins: it is written next.
+    if (this.dead || this.sizeDirty) return;
+    let size = Math.round(LibraryGridModel.clampSize(Zotero.Prefs.get("libraryIconView.size")));
+    if (size === this.size) return;
+    if (!this.pendingAnchor) this.pendingAnchor = this.captureAnchor();
+    this.size = size;
+    if (this.slider && Number(this.slider.value) !== size) this.slider.value = size;
+    this.updateTier();
+    this.scheduleRender({ animate: true });
+  }
+
+  // Grid or list. With a view for each collection, the grid follows what is
+  // stored for the place it shows, and a place without a view of its own stays
+  // as it is; with one view for every place, all the grids change together.
+  followMode() {
+    if (this.dead || !this.root) return;
+    this.modes = LibraryGridModel.parseModes(Zotero.Prefs.get("libraryIconView.viewModes"));
+    let key = this.perCollection ? this.modeKey() : "";
+    let value = !key ? Zotero.Prefs.get("libraryIconView.enabled") !== false
+      : key in this.modes ? this.modes[key] : this.enabled;
+    if (value !== this.enabled) this.setEnabled(value, false);
+  }
+
+  // The page of a PDF and the file of an item shown as previews: the cards ask
+  // again, and an item whose file changed is looked at anew, as in setPreviewFile().
+  followChoices() {
+    if (this.dead) return;
+    let pages = LibraryGridModel.parsePages(Zotero.Prefs.get("libraryIconView.previewPages"));
+    let choices = LibraryGridModel.parseChoices(Zotero.Prefs.get("libraryIconView.previewFiles"));
+    let changed = JSON.stringify(pages) !== JSON.stringify(this.pages);
+    for (let key of new Set([...Object.keys(this.choices), ...Object.keys(choices)])) {
+      if (this.choices[key] === choices[key]) continue;
+      changed = true;
+      let item = null;
+      try { item = Zotero.Items.getByLibraryAndKey(Number(key.split("/")[0]), key.split("/")[1]); } catch (_) {}
+      if (!item) continue;
+      this.missing.delete(item.id);
+      this.previewable.delete(item.id);
+      this.engine.invalidate?.(item.id);
+      this.invalidatePreview(item.id);
+    }
+    this.pages = pages;
+    this.choices = choices;
+    if (changed && this.root) this.refresh(true);
+  }
+
+  // The letter of the shortcut, which the tooltip of the button names.
+  followShortcut() {
+    if (!this.dead && this.button) this.applyMode();
+  }
+
+  // The three setters behind the options menu write a preference, which the
+  // settings page shows too. This one chooses what is written under a card.
   setFields(fields) {
     Zotero.Prefs.set("libraryIconView.captionFields", fields.join(","));
     this.applyPrefs();
   }
 
+  // Switch the wall of images on or off.
   setWall(value) {
     Zotero.Prefs.set("libraryIconView.wall", !!value);
     // A wall has no room for titles.
@@ -275,22 +444,27 @@ var LibraryIconView = class {
     this.applyPrefs();
   }
 
+  // Leave out, or not, the items without a preview.
   setHideMissing(value) {
     Zotero.Prefs.set("libraryIconView.hideNoPreview", !!value);
     this.applyPrefs();
   }
 
+  // The wall is drawn only while titles are hidden.
   isWall() {
     return !this.captions && this.wallPref;
   }
 
   // ---- The shape of each preview ----
 
+  // The file the shapes are kept in, beside the previews: it reads the cache
+  // folder of the engine. Null without a profile.
   ratiosPath() {
     let folder = this.engine?._diskDirectory;
     return folder && typeof PathUtils !== "undefined" ? PathUtils.join(folder, "shapes.json") : null;
   }
 
+  // Read the shapes kept by an earlier session; those learnt meanwhile win.
   async loadRatios() {
     let path = this.ratiosPath();
     if (!path || typeof IOUtils === "undefined") return;
@@ -306,6 +480,8 @@ var LibraryIconView = class {
     catch (_) { /* Nothing kept yet. */ }
   }
 
+  // Write the shapes, if one changed since the last time. Called five seconds
+  // after a change, and when the grid is destroyed.
   saveRatios() {
     this.window.clearTimeout(this.ratiosTimer);
     this.ratiosTimer = null;
@@ -319,6 +495,9 @@ var LibraryIconView = class {
       .catch(error => Zotero.debug("ZotGrid shapes: " + error.message));
   }
 
+  // A preview has come: note its shape, width over height, to a thousandth.
+  // Called by the engine for every preview it answers with, and again when a
+  // card receives its image. A change too small to see is ignored.
   noteRatio(id, result) {
     let ratio = Number(result?.width) / Number(result?.height);
     if (!(ratio > 0) || !Number.isFinite(ratio)) return;
@@ -340,6 +519,9 @@ var LibraryIconView = class {
 
   // ---- Which size of preview the cards ask for ----
 
+  // Choose between the reduced copy and the full preview, from the size at
+  // which cards are drawn, in pixels of the screen. A change makes every card
+  // ask again.
   updateTier() {
     if (typeof this.engine.setTier !== "function") return;
     let scale = Number(this.window.devicePixelRatio) || 1;
@@ -355,6 +537,8 @@ var LibraryIconView = class {
 
   // ---- Previews made ahead, while nobody is at the keyboard ----
 
+  // Hand the engine the items of the view, in order, to draw while the computer
+  // is idle; or stop it, when the grid is not shown or the setting is off.
   startPreparing() {
     if (typeof this.engine.prepare !== "function") return;
     if (this.dead || !this.enabled || Zotero.Prefs.get("libraryIconView.prepare") === false) {
@@ -367,6 +551,9 @@ var LibraryIconView = class {
 
   // ---- List or grid, for each collection ----
 
+  // What names the place shown, for its view to be remembered: the ids of the
+  // rows selected in Zotero's collection tree (a library, a collection, a saved
+  // search; several of them in Zotero 10).
   modeKey(view = this.view) {
     return this.collectionRows(view).map(row => row.id).join("+");
   }
@@ -380,10 +567,13 @@ var LibraryIconView = class {
     if (key in this.modes && this.modes[key] !== this.enabled) this.setEnabled(this.modes[key], false);
   }
 
+  // Show the grid (true) or Zotero's list (false). remember is false when the
+  // change only follows the collection shown: nothing is stored then.
   setEnabled(value, remember = true) {
     value = !!value;
     if (value === this.enabled) return;
     this.enabled = value;
+    // Leaving the grid: stop what was going on in it.
     if (!value) {
       this.endMarquee(false);
       this.viewer?.close();
@@ -394,13 +584,18 @@ var LibraryIconView = class {
       this.pendingAnchor = null;
     }
     if (remember) {
-      Zotero.Prefs.set("libraryIconView.enabled", value);
       let key = this.perCollection ? this.modeKey() : "";
       if (key) {
         this.currentModeKey = key;
-        this.modes = LibraryGridModel.withEntry(this.modes, key, value);
+        // The map is read again before it is written, here as for the pages and
+        // the files below: another grid may have added to it since this one last
+        // read it. It is written before the view itself, so that the grids told
+        // of either change find both in agreement.
+        this.modes = LibraryGridModel.withEntry(
+          LibraryGridModel.parseModes(Zotero.Prefs.get("libraryIconView.viewModes")), key, value);
         Zotero.Prefs.set("libraryIconView.viewModes", JSON.stringify(this.modes));
       }
+      Zotero.Prefs.set("libraryIconView.enabled", value);
     }
     this.applyMode();
     if (value) this.refresh(true);
@@ -412,6 +607,10 @@ var LibraryIconView = class {
     this.engine.setDiskLimit?.(this.cacheLimit);
   }
 
+  // The grid's menus are XUL pop-ups, as Zotero's are. The sort menu and the
+  // options menu are added beside Zotero's item menu, and two submenus at the
+  // end of that menu itself. Without Zotero's item menu, found by its id, none
+  // of them is built, and the two buttons do nothing.
   buildMenus() {
     this.itemMenu = this.doc.getElementById("zotero-itemmenu");
     if (!this.itemMenu || typeof this.doc.createXULElement !== "function") return;
@@ -440,6 +639,8 @@ var LibraryIconView = class {
 
   // ---- The options button ----
 
+  // Build the options menu anew, from the current state, and open it under
+  // its button.
   openOptionsMenu() {
     if (!this.optionsMenu) return;
     let entry = (label, attrs = {}) => this.xul("menuitem", { label, ...attrs });
@@ -457,6 +658,7 @@ var LibraryIconView = class {
     this.optionsMenu.openPopup(this.optionsButton, "after_end", 0, 2, false, false);
   }
 
+  // An entry of the options menu was chosen.
   onOptionsCommand(event) {
     let field = event.target.getAttribute?.("data-ziv-field");
     let option = event.target.getAttribute?.("data-ziv-option");
@@ -466,6 +668,9 @@ var LibraryIconView = class {
     else if (option === "settings") this.openSettings();
   }
 
+  // Open Zotero's settings on the page of the plugin, whose id bootstrap.js
+  // left on the class. Zotero.Utilities.Internal is, as it says, not a public
+  // interface.
   openSettings() {
     try { Zotero.Utilities.Internal.openPreferences(LibraryIconView.paneID || "zotero-prefpane-general"); }
     catch (error) { Zotero.logError(error); }
@@ -473,6 +678,8 @@ var LibraryIconView = class {
 
   // ---- The file an item previews, in Zotero's item menu ----
 
+  // Called each time Zotero's item menu opens: show "Preview File" for one
+  // selected regular item, with an entry for each of its files that can be drawn.
   updateFileMenu() {
     this.fileTarget = null;
     if (!this.fileMenu) return;
@@ -505,6 +712,7 @@ var LibraryIconView = class {
     return title && name && title !== name ? `${title} — ${name}` : title || name || this.t("untitled");
   }
 
+  // An entry of "Preview File" was chosen.
   onFileCommand(event) {
     let target = this.fileTarget, value = event.target.getAttribute?.("data-ziv-file");
     if (!target || !value) return;
@@ -517,6 +725,8 @@ var LibraryIconView = class {
   }
 
   // An image of one's own as the cover of an item: it becomes one of its files.
+  // path is given by the tests; otherwise a file dialog asks for it. Resolves
+  // to the new attachment, or to null.
   async addCoverImage(item, path = null) {
     try {
       path ||= await this.pickImage();
@@ -532,6 +742,8 @@ var LibraryIconView = class {
     }
   }
 
+  // Zotero's file dialog, for images only. Resolves to a path, or to null.
+  // The module is Zotero's own, and has changed its address between versions.
   async pickImage() {
     let { FilePicker } = ChromeUtils.importESModule("chrome://zotero/content/modules/filePicker.mjs");
     let picker = new FilePicker();
@@ -541,6 +753,9 @@ var LibraryIconView = class {
   }
 
   // The sort belongs to Zotero's item list: it is read from there and changed there.
+  // Returns {columns, field, direction, sortable}, or null when the view does
+  // not offer what is needed; the sort button is then hidden. _getColumns and
+  // tree._columns are private to Zotero's item view.
   sortState() {
     let view = this.view;
     if (!view || typeof view.getSortField !== "function" || typeof view._getColumns !== "function") return null;
@@ -565,6 +780,8 @@ var LibraryIconView = class {
     return label;
   }
 
+  // Show the current sort on the button. Called at every refresh and by the
+  // poll; does nothing while the sort is the same.
   updateSort() {
     if (!this.sortButton) return;
     let state = this.sortState();
@@ -584,6 +801,7 @@ var LibraryIconView = class {
       ? "M10 4v12M5.5 11.5 10 16l4.5-4.5" : "M10 16V4M5.5 8.5 10 4l4.5 4.5" }]], 12));
   }
 
+  // Build the sort menu from the columns of the list, and open it under its button.
   openSortMenu() {
     let state = this.sortState();
     if (!state?.sortable || !this.sortMenu) return;
@@ -598,6 +816,7 @@ var LibraryIconView = class {
     this.sortMenu.openPopup(this.sortButton, "after_start", 0, 2, false, false);
   }
 
+  // An entry of the sort menu was chosen: a field, or a direction.
   onSortCommand(event) {
     let state = this.sortState();
     if (!state?.sortable) return;
@@ -611,6 +830,10 @@ var LibraryIconView = class {
     else if (direction) this.setSort(state.field, direction);
   }
 
+  // Sort Zotero's list by a field (the dataKey of a column), ascending (1) or
+  // descending (-1); the grid follows. Resolves to true when the list is sorted
+  // that way. It goes through the list's own column toggle, which is private
+  // to Zotero, as are _getColumnPrefs and _storeColumnPrefs.
   async setSort(field, direction) {
     let view = this.view, state = this.sortState();
     direction = direction < 0 ? -1 : 1;
@@ -646,6 +869,8 @@ var LibraryIconView = class {
     return true;
   }
 
+  // The key under which a choice is kept for an item or an attachment:
+  // "libraryID/key", which, unlike the item's ID, is the same after a sync.
   pageKey(attachment) {
     return attachment?.libraryID && attachment.key ? `${attachment.libraryID}/${attachment.key}` : "";
   }
@@ -674,6 +899,7 @@ var LibraryIconView = class {
       entry("first", "pageFirst", page <= 1));
   }
 
+  // An entry of "Preview Page" was chosen.
   onPageCommand(event) {
     let target = this.pageTarget, action = event.target.getAttribute?.("data-ziv-page");
     if (!target || !action) return;
@@ -692,10 +918,14 @@ var LibraryIconView = class {
     return Number.isInteger(value) && value >= 1 ? value : null;
   }
 
+  // Choose the page of a PDF shown as its preview; pages, when known, bounds
+  // it. Returns false when nothing changes.
   setPreviewPage(attachmentID, page, pages) {
     let key = this.pageKey(Zotero.Items.get(attachmentID));
     page = LibraryGridModel.clampPage(page, pages);
-    if (!key || (this.pages[key] || 1) === page) return false;
+    if (!key) return false;
+    this.pages = LibraryGridModel.parsePages(Zotero.Prefs.get("libraryIconView.previewPages"));
+    if ((this.pages[key] || 1) === page) return false;
     this.pages = LibraryGridModel.withPage(this.pages, key, page);
     Zotero.Prefs.set("libraryIconView.previewPages", JSON.stringify(this.pages));
     // Every card showing this file asks again and keeps its image until the new page is ready.
@@ -708,10 +938,13 @@ var LibraryIconView = class {
     if (!status || status.reason || status.mime !== "application/pdf" || !(status.page >= 1)) return;
     let key = this.pageKey(Zotero.Items.get(status.attachmentID));
     if (!key || (this.pages[key] || 1) <= status.page) return;
-    this.pages = LibraryGridModel.withPage(this.pages, key, status.page);
+    this.pages = LibraryGridModel.withPage(
+      LibraryGridModel.parsePages(Zotero.Prefs.get("libraryIconView.previewPages")), key, status.page);
     Zotero.Prefs.set("libraryIconView.previewPages", JSON.stringify(this.pages));
   }
 
+  // A small line drawing, as inline SVG on a grid of 20 by 20. shapes is a list
+  // of [tag, attributes]. It takes the colour of the text around it.
   icon(shapes, size = 18) {
     let ns = "http://www.w3.org/2000/svg";
     let svg = this.doc.createElementNS(ns, "svg");
@@ -726,8 +959,11 @@ var LibraryIconView = class {
     return svg;
   }
 
+  // Follow Zotero's current item view (ZoteroPane.itemsView): listen to its
+  // refresh and select events, and stop listening to the one it replaces. A
+  // view without what the grid needs is ignored, and the grid then stays empty.
   bindView() {
-    let candidate = this.window.ZoteroPane?.itemsView;
+    let candidate = this.zoteroItems();
     let view = candidate?.onRefresh && candidate?.onSelect && typeof candidate.getSortedItems === "function"
       ? candidate : null;
     if (view === this.view) return;
@@ -738,6 +974,8 @@ var LibraryIconView = class {
     view?.onSelect?.addListener(this.onSelect);
   }
 
+  // The rows of the collection tree that the view shows: several in Zotero 10,
+  // one in Zotero 9.
   collectionRows(view = this.view) {
     if (!view) return [];
     // Zotero 10 removed the singular property. Do not even read it when the
@@ -749,14 +987,23 @@ var LibraryIconView = class {
     return view.collectionTreeRow ? [view.collectionTreeRow] : [];
   }
 
+  // A text that changes when the place shown does. It tells another collection
+  // from a change within the same one.
   contextKey(view = this.view) {
     return JSON.stringify([view?.viewMode || "",
       this.collectionRows(view).map(row => [row.id, row.ref?.libraryID])]);
   }
 
+  // The fallback, every 1.2 seconds while the grid is visible: refresh if the
+  // view, its rows (two private fields, compared by identity), their number or
+  // the place shown are no longer the same. The sort shown and the size of the
+  // previews asked for are brought up to date on the way.
   pollView() {
     this.bindView();
     this.updateSort();
+    // The window may have been moved to a screen of another density, which
+    // nothing announces: the copy of the previews to ask for is worked out again.
+    this.updateTier();
     if (!this.view) return;
     let state = [this.view, this.view._rows, this.view._rowMap,
       this.view.rowCount, this.contextKey()];
@@ -765,6 +1012,8 @@ var LibraryIconView = class {
     this.refresh();
   }
 
+  // Refresh a tenth of a second from now, once for a burst of calls. force
+  // makes every card ask for its preview again even if the list is the same.
   scheduleRefresh(force = false) {
     if (this.dead) return;
     this.forceRefresh ||= force;
@@ -775,12 +1024,18 @@ var LibraryIconView = class {
     }, 100);
   }
 
+  // The card at the top of the viewport, to keep it there across a change of
+  // layout (see captureAnchor() in model.js). Its ID is kept too, in case the
+  // list changes meanwhile.
   captureAnchor() {
     let anchor = LibraryGridModel.captureAnchor(this.layout, this.viewport.scrollTop, this.items.length);
     if (anchor) anchor.id = this.items[anchor.index]?.id;
     return anchor;
   }
 
+  // Draw at the next animation frame, once for several calls. preserveAnchor
+  // keeps the card at the top in place; animate lets cards glide to their new
+  // places.
   scheduleRender({ preserveAnchor = false, animate = false } = {}) {
     if (this.dead || !this.enabled) return;
     if (preserveAnchor && !this.pendingAnchor) this.pendingAnchor = this.captureAnchor();
@@ -792,12 +1047,16 @@ var LibraryIconView = class {
     });
   }
 
+  // The same for the card under a point of the viewport, for zooming.
   captureAnchorAt(x, y) {
     let anchor = LibraryGridModel.captureAnchorAt(this.layout, this.viewport.scrollTop, this.items.length, x, y);
     if (anchor) anchor.id = this.items[anchor.index]?.id;
     return anchor;
   }
 
+  // Change the size of cells. anchor is what stays in place: the point under
+  // the pointer for a gesture, the card at the top otherwise. The preference
+  // is written a moment after the last change.
   setSize(value, anchor = null) {
     let size = Math.round(LibraryGridModel.clampSize(value));
     if (size === this.size) return;
@@ -811,6 +1070,7 @@ var LibraryIconView = class {
     this.scheduleRender({ animate: true });
   }
 
+  // Write the size to the preferences, and see which copy of the previews fits it.
   persistSize() {
     this.window.clearTimeout(this.sizeTimer);
     if (!this.sizeDirty) return;
@@ -819,6 +1079,8 @@ var LibraryIconView = class {
     if (!this.dead) this.updateTier();
   }
 
+  // Zoom with a pinch, or with the wheel while Cmd or Ctrl is held. Any other
+  // wheel event scrolls as usual.
   onWheel(event) {
     if (this.dead || !this.enabled || !(event.ctrlKey || event.metaKey)) return;
     // Gecko delivers a macOS trackpad pinch as ctrl+wheel. Cancelling it also
@@ -845,6 +1107,7 @@ var LibraryIconView = class {
     this.setSize(gesture.size, { ...gesture.anchor });
   }
 
+  // Show or hide the titles: the button of the toolbar.
   setCaptions(value) {
     value = !!value;
     if (value === this.captions) return;
@@ -856,6 +1119,8 @@ var LibraryIconView = class {
     this.scheduleRender({ animate: true });
   }
 
+  // Put titles, wall and the number of caption lines on the root element, where
+  // the style sheet reads them, and bring the titles button up to date.
   applyCaptions() {
     this.root.setAttribute("data-captions", String(!!this.captions));
     this.root.setAttribute("data-wall", String(this.isWall()));
@@ -867,10 +1132,13 @@ var LibraryIconView = class {
     this.captionButton.title = label;
   }
 
+  // The button and the shortcut for list or grid.
   toggle() {
     this.setEnabled(!this.enabled);
   }
 
+  // Show the grid over the list, or the list. The list is only made invisible:
+  // Zotero keeps it up to date, and it is what the grid reads.
   applyMode() {
     this.root.hidden = !this.enabled;
     this.tree.style.visibility = this.enabled ? "hidden" : this.originalVisibility;
@@ -887,6 +1155,10 @@ var LibraryIconView = class {
     this.button.replaceChildren(svg);
   }
 
+  // Read the items from Zotero's view and draw them. Nothing is redrawn when
+  // the list is the same as the last time, unless force is set: every card
+  // then writes its texts again and asks for its preview again. Called after
+  // each change Zotero announces, by the poll, and after the grid's own changes.
   refresh(force = false) {
     if (this.dead) return;
     this.bindView();
@@ -896,21 +1168,29 @@ var LibraryIconView = class {
     if (!this.view) return;
     let collection = this.contextKey();
     this.pollState = [this.view, this.view._rows, this.view._rowMap, this.view.rowCount, collection];
+    // The rows of Zotero's list, in its order; a child listed under its parent
+    // belongs to the parent's card.
     let items = LibraryGridModel.topLevel(this.view.getSortedItems().filter(item => item instanceof Zotero.Item));
     let all = items.length;
     if (this.hideMissing) items = items.filter(item => this.hasPreview(item));
     this.hidden = all - items.length;
+    // The place shown and the ids in order: any change of content or of order
+    // makes another key.
     let key = collection + ":" + items.map(item => item.id).join(",");
     if (force || key !== this.key) {
       if (key !== this.key) this.engine.clearQueue();
       this.previewEpoch++;
+      // Another place starts at its top; the same place keeps its top card.
       if (collection !== this.collection) {
         this.viewport.scrollTop = 0;
         this.pendingAnchor = null;
       }
       else if (!this.pendingAnchor) this.pendingAnchor = this.captureAnchor();
       this.collection = collection;
-      this.key = key;
+      // The key says that this list is drawn: it is kept once render() has
+      // returned. If drawing fails, the next refresh finds another key and
+      // tries again, instead of taking the list for shown.
+      this.key = null;
       this.items = items;
       this.itemsVersion++;
       this.titles = null;
@@ -921,11 +1201,15 @@ var LibraryIconView = class {
         + (this.hidden ? " · " + this.t("hiddenCount", this.hidden) : "");
       if (this.viewer?.open && !items.some(item => item.id === this.viewer.item?.id)) this.viewer.close();
       this.render();
+      this.key = key;
       this.startPreparing();
     }
     this.syncSelection();
   }
 
+  // Mount the cards in view and two rows around them, put them in place, and
+  // ask for the previews that are missing. The cards outside are unmounted:
+  // the whole list is never in the document.
   render() {
     if (this.dead || !this.enabled || !this.viewport) return;
     if (this.renderFrame !== null) this.window.cancelAnimationFrame(this.renderFrame);
@@ -942,6 +1226,7 @@ var LibraryIconView = class {
       && !this.window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     this.animateNextRender = false;
     let before = animate ? new Map([...this.cards].map(([id, card]) => [id, card.getBoundingClientRect()])) : null;
+    // Put the anchored card back where it was; it may have moved in the list.
     if (this.pendingAnchor) {
       let index = this.items.findIndex(item => item.id === this.pendingAnchor.id);
       if (index >= 0) this.pendingAnchor.index = index;
@@ -951,7 +1236,9 @@ var LibraryIconView = class {
     }
     if (this.canvas.style.height !== `${layout.height}px`) this.canvas.style.height = `${layout.height}px`;
     if (Math.abs(this.viewport.scrollTop - scrollTop) > 0.5) this.viewport.scrollTop = scrollTop;
+    // The scroll position may just have changed: work out the range again.
     layout = this.layout = this.computeLayout(width, scrollTop, height);
+    // Nothing that matters to the cards has changed since the last render.
     let signature = [layout.start, layout.end, layout.columns, layout.cellWidth,
       layout.rowHeight, layout.left, this.items.length, this.previewEpoch, layout.wall ? this.wallShape.key : ""].join(":");
     if (signature === this.renderSignature) return;
@@ -967,6 +1254,8 @@ var LibraryIconView = class {
       return;
     }
     this.empty?.remove(); this.empty = null;
+    // The engine is told which cards exist, and which are in view, before
+    // anything is asked of it.
     let wanted = new Set(this.items.slice(layout.start, layout.end).map(item => item.id));
     let priorityItems = new Set();
     let places = new Map();
@@ -984,6 +1273,7 @@ var LibraryIconView = class {
       let item = this.items[i];
       let card = this.cards.get(item.id);
       if (!card) {
+        // A card kept from before is used again when there is one.
         card = this.detachedCards.get(item.id) || this.createCard(item);
         this.detachedCards.delete(item.id);
         this.cards.set(item.id, card);
@@ -994,6 +1284,7 @@ var LibraryIconView = class {
       if (retained) this.touchPreview(item.id, retained);
       if (!card._previewReady && !card._previewPending) previewRequests.push({ card, item, index: i });
       let place = places.get(i);
+      // A card is placed by a transform, which costs no layout of the others.
       let geometry = `${place.x}:${place.y}:${place.width}:${place.height}`;
       if (card._geometry !== geometry) {
         card._motion?.cancel(); card._motion = null;
@@ -1054,6 +1345,7 @@ var LibraryIconView = class {
 
   // ---- Items without a preview ----
 
+  // Whether an attachment is of a kind the engine can draw, by its type alone.
   supportsFile(attachment) {
     if (!attachment || attachment.deleted || attachment.isFileAttachment?.() === false) return false;
     let mime = String(attachment.attachmentContentType || "").toLowerCase();
@@ -1081,6 +1373,8 @@ var LibraryIconView = class {
     return value;
   }
 
+  // An item turned out to have no preview. When such items are hidden, the
+  // list is filtered again.
   noteMissing(item, status) {
     // A cover still being looked for is not a verdict.
     if (!status?.reason || this.covers?.state(item) === "pending" || this.missing.has(item.id)) return;
@@ -1103,6 +1397,8 @@ var LibraryIconView = class {
 
   // ---- The file an item previews ----
 
+  // The attachment chosen as the preview of an item, or null: no choice, or a
+  // choice that no longer holds (the file was deleted, or moved to another item).
   chosenFile(item) {
     let key = this.pageKey(item), chosen = key && this.choices[key];
     if (!chosen) return null;
@@ -1113,10 +1409,12 @@ var LibraryIconView = class {
     catch (_) { return null; }
   }
 
+  // Choose the file an item previews; null goes back to the automatic choice.
   setPreviewFile(item, attachment) {
     let key = this.pageKey(item);
     if (!key) return false;
-    this.choices = LibraryGridModel.withEntry(this.choices, key, attachment?.key || null);
+    this.choices = LibraryGridModel.withEntry(
+      LibraryGridModel.parseChoices(Zotero.Prefs.get("libraryIconView.previewFiles")), key, attachment?.key || null);
     Zotero.Prefs.set("libraryIconView.previewFiles", JSON.stringify(this.choices));
     this.missing.delete(item.id);
     this.previewable.delete(item.id);
@@ -1126,6 +1424,8 @@ var LibraryIconView = class {
     return true;
   }
 
+  // Unmount a card and keep it for a while, so that scrolling back finds it
+  // ready. The keyboard focus is not left on an element that leaves the document.
   retireCard(card) {
     if (card.contains(this.doc.activeElement)) this.viewport.focus({ preventScroll: true });
     card._motion?.cancel(); card._motion = null;
@@ -1138,6 +1438,8 @@ var LibraryIconView = class {
     while (this.detachedCards.size > 48) this.detachedCards.delete(this.detachedCards.keys().next().value);
   }
 
+  // A card for an item: the preview (a placeholder until the image comes), the
+  // caption, and the listeners of the card.
   createCard(item) {
     let card = this.el("div", { class: "ziv-card", role: "option", tabindex: "-1", draggable: "true", "data-item-id": item.id });
     // FLIP coordinates require this origin even if Gecko retains an older stylesheet after a hot update.
@@ -1164,9 +1466,18 @@ var LibraryIconView = class {
     card.addEventListener("dblclick", event => this.open(item, event));
     card.addEventListener("dragstart", event => this.startDrag(event, item.id));
     card.addEventListener("dragend", () => this.endDrag());
+    // As in the list, a right-click on an item that is not selected selects it
+    // first. ZoteroPane.onItemsContextMenuOpen is what Zotero's own list calls
+    // to build and open the item menu. The commands of that menu act on Zotero's
+    // whole selection: an item selected there that has no card leaves it first,
+    // and if Zotero keeps it selected all the same, no menu is opened.
     card.addEventListener("contextmenu", async event => {
       event.preventDefault();
       if (!this.view.getSelectedItems(true).includes(item.id)) await this.select(item.id, {});
+      else {
+        let { shown, hidden } = this.selectedCards();
+        if (hidden && !(await this.narrowSelection(this.view, shown))) return;
+      }
       this.window.ZoteroPane.onItemsContextMenuOpen(event);
     });
     card._itemID = item.id;
@@ -1176,6 +1487,8 @@ var LibraryIconView = class {
     return card;
   }
 
+  // Write the texts of an item on its card: title, caption lines, tooltip, and
+  // the text of a note.
   describeCard(card, item) {
     let title = item.getDisplayTitle?.() || item.getField?.("title") || this.t("untitled");
     let creator = item.getField?.("firstCreator") || "";
@@ -1215,11 +1528,13 @@ var LibraryIconView = class {
     return "";
   }
 
+  // The tags of an item, by name.
   tagsOf(item) {
     try { return (item.getTags?.() || []).map(tag => tag.tag).filter(Boolean); }
     catch (_) { return []; }
   }
 
+  // The text of a note, cut to fit a card.
   noteBody(item) {
     try { return LibraryGridModel.noteText(item.getNote()); }
     catch (_) { return ""; }
@@ -1242,6 +1557,8 @@ var LibraryIconView = class {
     if (card._tooltip) card.title = `${card._tooltip}\n${card._missing}`;
   }
 
+  // The card must be asked about again: write its texts anew and let it
+  // request its preview. The image it shows stays until the answer comes.
   updateCard(card, item) {
     this.describeCard(card, item);
     card._previewEpoch = this.previewEpoch;
@@ -1250,6 +1567,9 @@ var LibraryIconView = class {
     card._previewToken = (card._previewToken || 0) + 1;
   }
 
+  // Ask the engine for the preview of a card and show the answer. Every step
+  // tests the token of the card: a card used again or asked again meanwhile
+  // ignores the earlier answer.
   loadThumbnail(card, item) {
     let token = card._previewToken = (card._previewToken || 0) + 1;
     card._previewPending = true;
@@ -1269,6 +1589,7 @@ var LibraryIconView = class {
         }).catch(() => {});
       }
     }
+    // The answer itself, once the engine has looked at the file.
     this.engine.get(item, { visibleOnly: true }).then(async result => {
       if (this.dead || token !== card._previewToken || !card.isConnected) return;
       if (result?.src) {
@@ -1315,11 +1636,15 @@ var LibraryIconView = class {
     });
   }
 
+  // The <img> of a preview. Its width and height give it its shape before it loads.
   thumbnailImage(result) {
     return this.el("img", { src: result.src, alt: "", draggable: "false", decoding: "async",
       width: result.width, height: result.height });
   }
 
+  // An image for an answer, decoded before it is shown: the one kept for this
+  // item if it shows the same source, a new one otherwise. Resolves to the
+  // element; rejects when the image cannot be decoded.
   prepareThumbnail(id, result) {
     let retained = this.previewImages.get(id);
     if (retained?.src === result.src) {
@@ -1342,6 +1667,8 @@ var LibraryIconView = class {
     return loading.promise;
   }
 
+  // Keep the loaded image of an item, the most recent last, within the limits
+  // on their number and on the length of data URLs.
   rememberPreview(id, image, result) {
     let retained = this.previewImages.get(id);
     if (retained?.image === image) {
@@ -1361,6 +1688,10 @@ var LibraryIconView = class {
     }
   }
 
+  // Mark an image as just used, and ask Gecko to keep its decoded pixels
+  // (lockImage) as long as the estimated total stays within the budget; the
+  // images used least recently give up their lock first. Each lock taken here
+  // is given back by unlockPreview().
   touchPreview(id, retained) {
     this.previewImages.delete(id);
     this.previewImages.set(id, retained);
@@ -1390,6 +1721,7 @@ var LibraryIconView = class {
     catch (_) { /* Older Gecko builds can still reuse the loaded image node. */ }
   }
 
+  // Let Gecko discard the decoded pixels of an image when it needs the memory.
   unlockPreview(id) {
     let retained = this.lockedPreviewImages.get(id);
     if (!retained) return;
@@ -1399,6 +1731,8 @@ var LibraryIconView = class {
     retained.lockRequest = null;
   }
 
+  // Stop keeping the image of an item. cancelLoad also disowns an image of it
+  // that is still being decoded.
   forgetPreview(id, cancelLoad = true) {
     if (cancelLoad) this.previewLoads.delete(id);
     let retained = this.previewImages.get(id);
@@ -1408,6 +1742,7 @@ var LibraryIconView = class {
     this.previewImages.delete(id);
   }
 
+  // Forget the images of an item, and those drawn from an attachment, by ID.
   invalidatePreview(id) {
     id = Number(id);
     this.previewLoads.delete(id);
@@ -1416,9 +1751,12 @@ var LibraryIconView = class {
     }
   }
 
+  // A click or a key chose a card: work out the new selection and give it to
+  // Zotero's item view, which owns it. event supplies the modifier keys.
   async select(id, event) {
     let ids = this.items.map(item => item.id);
-    let selected = LibraryGridModel.selection(ids, this.view.getSelectedItems(true), id, this.anchor,
+    // Of what Zotero has selected, only the items that have a card are kept.
+    let selected = LibraryGridModel.selection(ids, this.selectedCards().shown, id, this.anchor,
       event.metaKey || event.ctrlKey, event.shiftKey);
     if (!event.shiftKey) this.anchor = id;
     this.focusID = id;
@@ -1430,6 +1768,32 @@ var LibraryIconView = class {
     if (!this.viewer?.open) this.cards.get(id)?.focus({ preventScroll: true });
   }
 
+  // Zotero's selection can hold items that have no card: a child row open in
+  // the list, an item left out for having no preview, one that Zotero selected
+  // by itself after adding it. Zotero's own commands act on its whole
+  // selection, so the grid looks before it calls one of them.
+  // Returns {shown, hidden}: the selected ids that have a card, in Zotero's
+  // order, and how many selected items have none.
+  selectedCards(view = this.view) {
+    let cards = new Set(this.items.map(item => item.id));
+    let selected = view?.getSelectedItems?.(true) || [];
+    let shown = selected.filter(id => cards.has(id));
+    return { shown, hidden: selected.length - shown.length };
+  }
+
+  // Leave in Zotero's selection only `shown`, the selected items that have a
+  // card. Zotero's item view changes its selection asynchronously. Resolves to
+  // true when it then has nothing else selected and the same place is still
+  // shown: only then may a command of Zotero be called for the grid.
+  async narrowSelection(view, shown) {
+    let context = this.contextKey(view);
+    await view.selectItems(shown, true, true);
+    if (this.dead || !this.enabled || this.view !== view || this.contextKey(view) !== context) return false;
+    this.syncSelection();
+    return !this.selectedCards(view).hidden;
+  }
+
+  // Mark the mounted cards as Zotero's item view has them selected.
   syncSelection() {
     if (this.dead || !this.view) return;
     let selected = new Set(this.view.getSelectedItems(true));
@@ -1439,6 +1803,9 @@ var LibraryIconView = class {
     }
   }
 
+  // A card starts being dragged: Zotero's item view fills the drag as if its
+  // own row were dragged, so that every drop target of Zotero accepts it.
+  // getRowIndexByID, onDragStart and Zotero.DragDrop are internal to Zotero.
   startDrag(event, id) {
     this.bindView();
     let view = this.view;
@@ -1453,6 +1820,17 @@ var LibraryIconView = class {
     this.dragSource = { view, row: this.collectionRows(view)[0] };
     try {
       let wasSelected = view.getSelectedItems(true).includes(id);
+      // Zotero drags its whole selection when the row dragged is part of it. If
+      // that holds an item without a card, the drag does not start: the drag can
+      // only be filled now, and Zotero's selection only be changed a moment
+      // later. It is narrowed for the next drag.
+      let { shown, hidden } = this.selectedCards(view);
+      if (wasSelected && hidden) {
+        event.preventDefault();
+        this.endDrag();
+        this.narrowSelection(view, shown).catch(error => Zotero.logError(error));
+        return;
+      }
       // DataTransfer is writable only during this synchronous event. Zotero
       // selects an unselected source row and preserves an existing multiselection.
       // It also supplies the item IDs, file flavors and collection drag context
@@ -1482,6 +1860,7 @@ var LibraryIconView = class {
     }
   }
 
+  // The drag is over, dropped or not: Zotero's item view cleans up after itself.
   endDrag() {
     let source = this.dragSource;
     if (!source) return;
@@ -1493,6 +1872,9 @@ var LibraryIconView = class {
     }
   }
 
+  // Where files dragged from outside would land: {view, row, card, element},
+  // the row being -1 and the element the viewport for the empty space; or null
+  // when the drag is not one of files, or cannot be handled.
   fileDropTarget(event) {
     this.bindView();
     let view = this.view;
@@ -1514,6 +1896,9 @@ var LibraryIconView = class {
     return { view, row, card, element: card || this.viewport };
   }
 
+  // Files are dragged over the grid: Zotero's item view is asked whether, and
+  // how, it would take them, through a stand-in for the event of one of its own
+  // rows; the target is then marked.
   onFileDragOver(event) {
     if (this.dead || !this.enabled) return;
     event.preventDefault();
@@ -1550,6 +1935,8 @@ var LibraryIconView = class {
     }
   }
 
+  // Files are dropped: Zotero's item view imports them, into the collection or
+  // as attachments of the item of the card.
   async onFileDrop(event) {
     if (this.dead || !this.enabled) return;
     event.preventDefault();
@@ -1572,7 +1959,7 @@ var LibraryIconView = class {
       this.clearFileDrop();
       await pending;
       if (!this.dead && this.enabled && this.view === target.view
-        && this.window.ZoteroPane.itemsView === target.view
+        && this.zoteroItems() === target.view
         && this.contextKey(target.view) === context) this.scheduleRefresh(true);
     }
     catch (error) {
@@ -1581,10 +1968,13 @@ var LibraryIconView = class {
     }
   }
 
+  // The drag has left the grid, and not merely one of its elements.
   onFileDragLeave(event) {
     if (!event.relatedTarget || !this.root.contains(event.relatedTarget)) this.clearFileDrop();
   }
 
+  // Remove the mark of the drop target, and tell Zotero's item view that the
+  // drag is gone.
   clearFileDrop() {
     let target = this.fileDrop;
     if (!target) return;
@@ -1595,11 +1985,15 @@ var LibraryIconView = class {
     Zotero.DragDrop.currentDropEffect = null;
   }
 
+  // Open an item as a double-click in Zotero's list does.
   async open(item, event) {
     try { await this.window.ZoteroPane.viewItems([item], event); }
     catch (error) { Zotero.logError(error); }
   }
 
+  // Hand Space, Cmd+Y and Escape to the Zotero7QuickLook plugin, when it is
+  // installed (it is known by its menu item) and the settings leave the space
+  // bar to it. Returns true when the key was taken.
   forwardPreviewShortcut(event) {
     // Zotero7QuickLook owns its native-tree listener and open/close state.
     // Send it the same shortcut without moving focus or changing selection.
@@ -1624,16 +2018,31 @@ var LibraryIconView = class {
     return true;
   }
 
+  // Hand the digits to Zotero's item view, which toggles coloured tags.
+  // Returns true when the key was taken.
   forwardTagShortcut(event) {
     if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || event.isComposing
       || !/^(?:Digit|Numpad)[0-9]$/.test(event.code)) return false;
     this.bindView();
-    if (!this.view || typeof this.view.handleKeyDown !== "function") return false;
+    let view = this.view;
+    if (!view || typeof view.handleKeyDown !== "function") return false;
     // Use physical key codes, as Zotero does, including on non-US keyboards.
     // The native handler owns colored-tag positions, mixed selections, toggling,
     // and 0 (remove colored tags). Keep read-only libraries unchanged.
     let readOnly = this.collectionRows().some(row => row.editable === false)
       || this.view.getSelectedItems().some(item => item?.isEditable?.() === false);
+    // Zotero's handler tags its whole selection. With an item selected that has
+    // no card, the key is taken, the selection is narrowed to what the grid
+    // shows, and only then is the key handed over.
+    let { shown, hidden } = readOnly ? { shown: [], hidden: 0 } : this.selectedCards(view);
+    if (hidden) {
+      event.preventDefault(); event.stopPropagation();
+      if (shown.length) {
+        this.narrowSelection(view, shown).then(narrowed => { if (narrowed && !Zotero.locked) view.handleKeyDown(event); })
+          .catch(error => Zotero.logError(error));
+      }
+      return true;
+    }
     if (readOnly || this.view.handleKeyDown(event) === false) {
       event.preventDefault(); event.stopPropagation();
       return true;
@@ -1641,6 +2050,8 @@ var LibraryIconView = class {
     return false;
   }
 
+  // Delete and Backspace: Zotero's own delete command, once for each press of
+  // the key. Returns true when the key was taken.
   forwardDeleteShortcut(event) {
     if (!["Backspace", "Delete"].includes(event.key) || event.defaultPrevented || event.isComposing
       || this.dead || !this.enabled || event.target?.isContentEditable
@@ -1652,22 +2063,30 @@ var LibraryIconView = class {
     if (!this.view || typeof this.window.ZoteroPane?.deleteSelectedItems !== "function") return false;
     event.preventDefault(); event.stopPropagation();
     // A held key or an in-flight deletion must not act on the next selection.
-    if (event.repeat || this.deleting || Zotero.locked || !this.view.getSelectedItems(true).length) return true;
+    // And there is nothing to delete when no selected item has a card.
+    if (event.repeat || this.deleting || Zotero.locked || !this.selectedCards().shown.length) return true;
     let force = !!(event.metaKey || (!Zotero.isMac && event.shiftKey));
     this.deleteSelection(force);
     return true;
   }
 
+  // Run Zotero's delete command on its selection, then carry on from the
+  // selection Zotero leaves, if the same place is still shown.
   async deleteSelection(force) {
     this.deleting = true;
     let view = this.view;
     let rows = [...this.collectionRows(view)];
     let context = this.contextKey(view);
     try {
+      // Zotero's command deletes its whole selection: an item selected there
+      // that has no card leaves the selection first, and if Zotero keeps it
+      // selected all the same, nothing is deleted.
+      let { shown, hidden } = this.selectedCards(view);
+      if (hidden && !(await this.narrowSelection(view, shown))) return;
       // Keep native permissions, confirmation dialogs, cancellation, collection
       // removal, Trash, and permanent deletion in Zotero's own command.
       await this.window.ZoteroPane.deleteSelectedItems(force);
-      if (this.dead || !this.enabled || this.view !== view || this.window.ZoteroPane.itemsView !== view) return;
+      if (this.dead || !this.enabled || this.view !== view || this.zoteroItems() !== view) return;
       let currentRows = this.collectionRows(view);
       if (this.contextKey(view) !== context || rows.length !== currentRows.length
         || rows.some((row, index) => row !== currentRows[index])) return;
@@ -1685,6 +2104,9 @@ var LibraryIconView = class {
     finally { this.deleting = false; }
   }
 
+  // A key pressed in the grid. The closer look comes first while it is open;
+  // then the keys handed to Zotero; then moving, opening, selecting everything
+  // and typing a title.
   keydown(event) {
     if (this.viewer?.open) return this.viewer.keydown(event);
     if (this.forwardDeleteShortcut(event)) return;
@@ -1749,13 +2171,15 @@ var LibraryIconView = class {
   }
 
   // List or grid with one shortcut, from anywhere in the library tab.
+  // Zotero_Tabs is Zotero's bar of tabs: in another tab, the key is left alone.
   onWindowKey(event) {
     if (this.dead || event.repeat || event.altKey || !event.shiftKey
       || (Zotero.isMac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey)) return;
     let key = String(Zotero.Prefs.get("libraryIconView.shortcutKey") || "").trim().toUpperCase();
     if (!key || String(event.key).toUpperCase() !== key) return;
+    // Only for the library in front: with several library tabs, each grid hears the key.
     let tabs = this.window.Zotero_Tabs;
-    if (tabs && tabs.selectedID !== "zotero-pane") return;
+    if (tabs && tabs.selectedID !== (this.libraryView?.tabID || "zotero-pane")) return;
     event.preventDefault(); event.stopPropagation();
     this.toggle();
     if (this.enabled) this.viewport.focus({ preventScroll: true });
@@ -1763,10 +2187,13 @@ var LibraryIconView = class {
 
   // ---- A closer look at one item ----
 
+  // Whether the space bar opens the closer look: viewer.js is loaded and the
+  // setting is on.
   viewerAvailable() {
     return typeof LibraryViewer === "function" && Zotero.Prefs.get("libraryIconView.viewer") !== false;
   }
 
+  // Open the closer look on an item. Returns false when it is not available.
   openViewer(item) {
     if (!item || !this.viewerAvailable()) return false;
     this.viewer ||= new LibraryViewer(this);
@@ -1776,6 +2203,8 @@ var LibraryIconView = class {
 
   // ---- Selecting with a rectangle ----
 
+  // A press on the empty space starts a rectangle. Its corners are kept
+  // relative to the canvas, so that scrolling stretches it.
   onPointerDown(event) {
     if (event.button !== 0 || this.dead || !this.enabled || this.marquee) return;
     if (event.target !== this.viewport && event.target !== this.canvas && event.target !== this.empty) return;
@@ -1791,6 +2220,8 @@ var LibraryIconView = class {
     this.viewport.focus?.({ preventScroll: true });
   }
 
+  // The pointer moves with the button held: stretch the rectangle, after a
+  // few pixels so that a click stays a click, and scroll near the edges.
   onPointerMove(event) {
     let marquee = this.marquee;
     if (!marquee || event.pointerId !== marquee.pointer) return;
@@ -1816,6 +2247,7 @@ var LibraryIconView = class {
     }
   }
 
+  // Draw the rectangle and find the cards it touches.
   updateMarquee() {
     let marquee = this.marquee;
     if (!marquee || !this.layout) return;
@@ -1843,6 +2275,7 @@ var LibraryIconView = class {
     }
   }
 
+  // The button is released.
   onPointerUp(event) {
     let marquee = this.marquee;
     if (!marquee || event.pointerId !== marquee.pointer) return;
@@ -1882,42 +2315,69 @@ var LibraryIconView = class {
     }
   }
 
+  // Remove the grid from the window and give Zotero's list back. Called by
+  // bootstrap.js when the window closes or the plugin stops, and when init()
+  // failed. Whatever was added to the window or registered with Zotero is
+  // undone. Each step is tried on its own: one that fails is logged and the
+  // others still run, so that an error in one place never leaves the listeners,
+  // the observers or the elements of a grid behind, nor Zotero's list hidden.
+  // Safe to call twice.
   destroy() {
     if (this.dead) return;
-    this.endDrag();
-    this.clearFileDrop();
-    this.endMarquee(false);
-    try { this.viewer?.destroy(); } catch (_) {}
+    let step = action => {
+      try { action(); }
+      catch (error) {
+        try { Zotero.logError(error); } catch (_) {}
+      }
+    };
+    // What was going on in the grid, while it still answers.
+    step(() => this.endDrag());
+    step(() => this.clearFileDrop());
+    step(() => this.endMarquee(false));
+    step(() => this.viewer?.destroy());
     this.dead = true;
-    this.persistSize();
-    this.saveRatios();
-    this.window.clearTimeout(this.reflowTimer);
-    for (let observer of this.prefObservers || []) if (observer) Zotero.Prefs.unregisterObserver(observer);
-    try { this.covers?.destroy(); } catch (_) {}
-    if (this.renderFrame !== null) this.window.cancelAnimationFrame(this.renderFrame);
-    this.renderFrame = null;
-    this.window.clearInterval(this.interval);
-    this.window.clearTimeout(this.refreshTimer);
-    this.resize?.disconnect();
-    this.view?.onRefresh?.removeListener(this.onRefresh);
-    this.view?.onSelect?.removeListener(this.onSelect);
-    if (this.observerID) Zotero.Notifier.unregisterObserver(this.observerID);
-    if (this.cacheLimitObserver) Zotero.Prefs.unregisterObserver(this.cacheLimitObserver);
-    for (let dispose of this.disposers) dispose();
-    this.engine.destroy();
-    this.root?.remove(); this.style?.remove(); this.button?.remove();
-    this.sortMenu?.remove(); this.pageSeparator?.remove(); this.pageMenu?.remove();
-    this.fileMenu?.remove(); this.optionsMenu?.remove();
-    if (this.tree) {
-      this.tree.style.visibility = this.originalVisibility;
-      if (this.originalAria === null) this.tree.removeAttribute("aria-hidden");
-      else this.tree.setAttribute("aria-hidden", this.originalAria);
+    // What is not stored yet.
+    step(() => this.persistSize());
+    step(() => this.saveRatios());
+    // Timers, observers and listeners: everything that would call the grid again.
+    step(() => this.window.clearTimeout(this.reflowTimer));
+    for (let observer of this.prefObservers || []) {
+      if (observer) step(() => Zotero.Prefs.unregisterObserver(observer));
     }
-    if (this.pane) this.pane.style.position = this.originalPosition;
-    for (let card of [...this.cards.values(), ...this.detachedCards.values()]) card._motion?.cancel();
+    step(() => this.covers?.destroy());
+    step(() => { if (this.renderFrame !== null) this.window.cancelAnimationFrame(this.renderFrame); });
+    this.renderFrame = null;
+    step(() => this.window.clearInterval(this.interval));
+    step(() => this.window.clearTimeout(this.refreshTimer));
+    step(() => this.resize?.disconnect());
+    step(() => this.view?.onRefresh?.removeListener(this.onRefresh));
+    step(() => this.view?.onSelect?.removeListener(this.onSelect));
+    step(() => { if (this.observerID) Zotero.Notifier.unregisterObserver(this.observerID); });
+    step(() => { if (this.cacheLimitObserver) Zotero.Prefs.unregisterObserver(this.cacheLimitObserver); });
+    for (let dispose of this.disposers) step(dispose);
+    step(() => this.engine.destroy());
+    // The engine only knows the renderer of saved pages while they are switched
+    // on; a page may still be open from before they were switched off.
+    step(() => this.pageRenderer?.destroy());
+    // The elements added to the window.
+    for (let name of ["root", "style", "button", "sortMenu", "pageSeparator", "pageMenu", "fileMenu", "optionsMenu"]) {
+      step(() => this[name]?.remove());
+    }
+    // Zotero's own elements as they were found, if init() got as far as noting
+    // how they were: otherwise nothing was changed, and there is nothing to write.
+    if (this.recorded) {
+      step(() => { this.tree.style.visibility = this.originalVisibility; });
+      step(() => {
+        if (this.originalAria === null) this.tree.removeAttribute("aria-hidden");
+        else this.tree.setAttribute("aria-hidden", this.originalAria);
+      });
+      step(() => { this.pane.style.position = this.originalPosition; });
+    }
+    // The cards and the images kept.
+    step(() => { for (let card of [...this.cards.values(), ...this.detachedCards.values()]) card._motion?.cancel(); });
     this.cards.clear();
     this.detachedCards.clear();
-    for (let id of this.previewImages.keys()) this.forgetPreview(id);
+    step(() => { for (let id of [...this.previewImages.keys()]) this.forgetPreview(id); });
     this.previewLoads.clear();
   }
 };

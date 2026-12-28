@@ -1,3 +1,6 @@
+// The pure helpers of model.js: the layout of the grid and of the wall of images, the keys,
+// selection, what is written under a card, typing a title, the choices kept in
+// preferences, and ISBNs.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const model = require('../model.js');
@@ -238,6 +241,20 @@ test('a wall copes with an image wider than the grid, a single image, and none',
   assert.deepEqual([empty.start, empty.end], [0, 0]);
   assert.deepEqual(model.within(empty, { left: 0, top: 0, right: 500, bottom: 500 }, 0), []);
   assert.equal(model.move(empty, -1, 'ArrowDown', 0), -1);
+});
+
+test('a wall drawn for another list answers with nothing rather than with a card it does not hold', () => {
+  // The place was empty when the wall was laid out; three items have arrived since.
+  const empty = model.wall(model.wallRows([], 800, 172), 0, 600);
+  assert.equal(model.captureAnchor(empty, 0, 3), null);
+  assert.equal(model.captureAnchorAt(empty, 0, 3, 100, 100), null);
+  assert.equal(model.at(empty, 100, 100, 3), -1);
+  assert.deepEqual(model.within(empty, { left: 0, top: 0, right: 500, bottom: 500 }, 3), []);
+  assert.equal(model.move(empty, 1, 'ArrowDown', 3), 1, 'no row to go to: the card stays');
+  assert.equal(model.move(empty, 1, 'PageUp', 3, 600), 1);
+  // The wall held thirty cards; the list now has ten: a rectangle selects none past the tenth.
+  const wall = model.wall(model.wallRows(ratiosOf(30), 1000, 172), 0, 800);
+  assert.ok(model.within(wall, { left: -9999, top: -9999, right: 9999, bottom: 99999 }, 10).every(index => index < 10));
 });
 
 test('a wall of a large library draws only the rows around the view', () => {

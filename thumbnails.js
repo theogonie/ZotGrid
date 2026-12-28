@@ -1,5 +1,15 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Loaded into the bootstrap scope with Services.scriptloader.loadSubScript(). */
+/* Loaded into the bootstrap scope with Services.scriptloader.loadSubScript().
+   The preview engine. Given an item, it finds the file to preview and answers
+   with an image of it: from memory, from the cache on disk, or drawn anew.
+   grid.js creates one for each grid and asks it for the cards it shows;
+   viewer.js asks it for a larger image. The drawing itself is done elsewhere:
+   pages of PDFs and images in hidden documents (thumbnail-renderer.js), the
+   covers of EPUBs found by epub-cover.js, saved web pages by snapshot.js, and
+   the covers of books without a file fetched by covers.js.
+   A request goes through two queues: a look at the cache on disk first, four
+   at a time, then, if nothing is there, one of the render lanes. Requests for
+   the same file share one job. */
 
 var LibraryThumbnails = class LibraryThumbnails {
   /**
@@ -33,14 +43,19 @@ var LibraryThumbnails = class LibraryThumbnails {
     // A dense grid without captions can mount several hundred cards at once.
     // Offscreen jobs are pruned by setVisibleItems(), so this only bounds other callers.
     this.maxQueuedJobs = maxQueuedJobs;
+    // Recent answers by cache key, in the order they were last used:
+    // {result, bytes, attachmentID, failure}.
     this._cache = new Map();
     this._cacheBytes = 0;
+    // Jobs queued or running, by cache key: a second request for a file joins
+    // the first.
     this._pending = new Map();
     // Only compact file references survive memory-cache eviction. Never retain
     // the full image strings or decoded cards for every item in a large library.
     this._ready = new Map();
     // What each requested item previews: its file, page, and why none was made.
     this._status = new Map();
+    // The number of pages of each PDF drawn in this session, by attachment ID.
     this._pageCounts = new Map();
     this.pageOf = typeof pageOf === "function" ? pageOf : null;
     this.fileOf = typeof fileOf === "function" ? fileOf : null;
@@ -54,13 +69,19 @@ var LibraryThumbnails = class LibraryThumbnails {
     // Milliseconds since the person last used the keyboard or the mouse.
     this.idleTime = typeof idleTime === "function" ? idleTime : () => Infinity;
     this.prepareIdle = prepareIdle;
+    // The previews being made ahead, {items, index, onPrepare}, or null.
     this._prepare = null;
+    // Jobs waiting for a look at the cache on disk, then jobs waiting for a
+    // render lane.
     this._diskQueue = [];
     this._diskRunning = 0;
     this._queue = [];
+    // The items whose cards are mounted and, among them, those in view: both
+    // are given by setVisibleItems().
     this._visibleItems = new Set();
     this._priorityItems = new Set();
     this._destroyed = false;
+    // Raised by clearQueue(): work begun for an earlier list of items is dropped.
     this._generation = 0;
     this.maxConcurrentRenders = Number.isFinite(maxConcurrentRenders)
       ? Math.max(1, Math.min(8, Math.floor(maxConcurrentRenders))) : 3;
@@ -71,16 +92,24 @@ var LibraryThumbnails = class LibraryThumbnails {
     }));
     this._epubCover = typeof LibraryEPUBCover === "undefined" ? null
       : new LibraryEPUBCover({ Zotero, window });
+    // The cache folder, in the Zotero profile; null without a profile or without
+    // Zotero's md5, which names the files. Then previews live in memory only.
+    // Every path is put together by PathUtils.join, with the separator of the
+    // system: on Windows, Gecko refuses a path that holds a "/".
     this._diskDirectory = diskCache && Zotero.Profile?.dir && Zotero.Utilities?.Internal?.md5
-      ? Zotero.Profile.dir + "/cache/zoteroThumbLibrary/v2" : null;
+      ? PathUtils.join(Zotero.Profile.dir, "cache", "zoteroThumbLibrary", "v2") : null;
     // Earlier versions kept lossless PNG files there: removed once, in the background.
-    this._legacyDirectory = this._diskDirectory ? Zotero.Profile.dir + "/cache/zoteroThumbLibrary/v1" : null;
+    this._legacyDirectory = this._diskDirectory
+      ? PathUtils.join(Zotero.Profile.dir, "cache", "zoteroThumbLibrary", "v1") : null;
     this.maxDiskEntries = maxDiskEntries;
     this.maxDiskBytes = maxDiskBytes;
     this._diskReady = null;
-    this._diskDisabled = false;
+    // After a failure the cache on disk is left alone until this time.
+    this._diskPausedUntil = 0;
     this._diskWrites = 0;
     this._diskWriteSequence = 0;
+    // Part of the name of temporary files, different for each engine, so that
+    // two windows never write the same one.
     this._diskNonce = Date.now().toString(36) + Math.random().toString(36).slice(2);
     // An 800 px photograph can exceed 2 MiB as a lossless PNG.
     this._maxPNGBytes = 6 * 1024 * 1024;
@@ -113,6 +142,8 @@ var LibraryThumbnails = class LibraryThumbnails {
     return this._destroyed ? undefined : this._status.get(itemID);
   }
 
+  // What a status says of an attachment: its ID, its type, its file name, and
+  // whether it is a saved web page.
   _describe(attachment) {
     if (!attachment) return {};
     let filename = "";
@@ -128,14 +159,13 @@ var LibraryThumbnails = class LibraryThumbnails {
     return Number.isFinite(page) && page > 1 ? page : 1;
   }
 
-  // The file to preview for this item: {attachment, mime, path, stat, page, info},
-  // or {reason, attachment} when there is none.
   // The file Zotero itself would open for an item: a PDF first, then the file whose
   // address is the item's own, then the oldest (the order of Zotero's
   // getBestAttachments). It is read from what Zotero holds in memory, and Zotero's
   // database is never asked: a question put to it while a file is being saved makes
   // Zotero load a half-saved copy of that file, which its own item pane then fails
   // to show.
+  // Resolves to the attachment, or to false when the item has none to show.
   async _bestAttachment(item) {
     // Not an item of Zotero's own (a test double): there is nothing in memory to read.
     if (typeof item.getAttachments !== "function" || !this.Zotero.Items?.get) return item.getBestAttachment();
@@ -168,6 +198,11 @@ var LibraryThumbnails = class LibraryThumbnails {
     return files[0]?.file || false;
   }
 
+  // The file to preview for this item: {attachment, mime, path, stat}, or
+  // {reason, attachment} when there is none. The reasons are those of status();
+  // a null reason means that the request was abandoned meanwhile. item is a
+  // regular item or an attachment; eligible() says whether the answer is still
+  // wanted. Of the file itself, only its size and its date are read here.
   async _locate(item, eligible) {
     let attachment = null;
     const none = reason => ({ reason, attachment });
@@ -195,6 +230,14 @@ var LibraryThumbnails = class LibraryThumbnails {
     return { attachment, mime, path, stat };
   }
 
+  /**
+   * The preview of an item. Resolves to {src, width, height, attachmentID},
+   * where src is the address of a file of the cache or a data URL, or to null
+   * when there is no preview or when the request is no longer wanted.
+   * visibleOnly drops the request as soon as the card of the item is no longer
+   * mounted (see setVisibleItems()); background puts it behind everything the
+   * grid asks for.
+   */
   async get(item, { visibleOnly = false, background = false } = {}) {
     if (this._destroyed || !item) return null;
     const generation = this._generation;
@@ -238,6 +281,8 @@ var LibraryThumbnails = class LibraryThumbnails {
       // The first page keeps the key it always had, so existing previews stay valid.
       const page = mime === "application/pdf" ? this._page(item) : 1;
       const info = online ? { online: true, mime, page: 1 } : { ...this._describe(item), page };
+      // The size and the date of the file are part of the key: a file that
+      // changes gets a new preview.
       const key = this._tierKey(`${sourceID}|${path}|${stat.size}|${stat.lastModified}` + (page > 1 ? `|p${page}` : ""));
       const attachmentID = online ? null : item.id;
       const ready = this._ready.get(requestedItemID);
@@ -263,6 +308,7 @@ var LibraryThumbnails = class LibraryThumbnails {
         }
         this._forget(key);
       }
+      // Answered a moment ago, perhaps by a failure worth remembering.
       if (this._cache.has(key)) {
         const value = this._cache.get(key);
         this._cache.delete(key);
@@ -296,6 +342,7 @@ var LibraryThumbnails = class LibraryThumbnails {
     }
     catch (error) {
       this._log(error);
+      // A file that vanished between two steps is missing; the rest is a failure.
       return without(error?.name === "NotFoundError" ? "missing" : "failed");
     }
   }
@@ -309,6 +356,7 @@ var LibraryThumbnails = class LibraryThumbnails {
     if (this._destroyed || !item) return null;
     const token = this._largeToken = (this._largeToken || 0) + 1;
     const eligible = () => !this._destroyed && token === this._largeToken;
+    // A lane of its own, apart from those of the grid.
     const lane = this._largeLane ||= { browser: null, promise: null, abortActive: null, cancelLoad: null, job: null };
     // Only the newest request matters: a slow page must not delay the next one.
     lane.abortActive?.();
@@ -333,6 +381,7 @@ var LibraryThumbnails = class LibraryThumbnails {
       const job = { key: "large", large: true, attachmentID: attachment?.id ?? null, path, mime, sourceSize: stat.size,
         page: Math.max(1, Math.floor(Number(chosen)) || 1), size: Math.max(64, Math.min(4096, Math.floor(size))),
         info: {}, eligible, consumers: [] };
+      // The request just abandoned leaves the lane first.
       while (lane.job && eligible()) await new Promise(resolve => this.window.setTimeout(resolve, 15));
       if (!eligible()) return null;
       lane.job = job;
@@ -353,17 +402,25 @@ var LibraryThumbnails = class LibraryThumbnails {
     }
   }
 
+  // Whether work begun under `generation` for an item is still wanted: the
+  // engine lives, the list of items has not been replaced since, and, for a
+  // visibleOnly request, the card is still mounted.
   _eligible(generation, requestedItemID, visibleOnly) {
     return !this._destroyed && generation === this._generation
       && (!visibleOnly || this._visibleItems.has(requestedItemID));
   }
 
+  // A job is wanted as long as one of those who asked for it wants it.
   _jobEligible(job) {
     return job.consumers.some(consumer => this._eligible(job.generation,
       consumer.requestedItemID, consumer.visibleOnly));
   }
 
-  /** Update the rendered card IDs (including overscan) before requesting previews. */
+  /**
+   * Update the rendered card IDs (including overscan) before requesting previews.
+   * priorityItems are the cards in view, which are served first. Queued jobs
+   * that nobody wants any more are dropped; one already running goes on.
+   */
   setVisibleItems(ids, { priorityItems = [] } = {}) {
     this._visibleItems = new Set(ids);
     this._priorityItems = new Set(priorityItems);
@@ -382,6 +439,8 @@ var LibraryThumbnails = class LibraryThumbnails {
     this._prioritizeQueues();
   }
 
+  // Order both queues: the cards in view, then the other mounted cards, then
+  // the previews made ahead.
   _prioritizeQueues() {
     const priority = job => job.consumers.some(consumer => this._priorityItems.has(consumer.requestedItemID)) ? 2
       : job.consumers.some(consumer => !consumer.background) ? 1 : 0;
@@ -391,6 +450,8 @@ var LibraryThumbnails = class LibraryThumbnails {
     }
   }
 
+  // A job is over: note the outcome for each item that asked (its preview, or
+  // why it has none) and answer every request. result is null for no preview.
   _finish(job, result, failure = null) {
     if (job.finished) return;
     job.finished = true;
@@ -439,6 +500,9 @@ var LibraryThumbnails = class LibraryThumbnails {
     }
   }
 
+  // Give the waiting jobs to the free render lanes. Each job is drawn, written
+  // to the cache on disk, remembered and answered; an error marks the preview
+  // as failed and leaves the lane free for the next job.
   _pump() {
     if (this._destroyed) return;
     for (const lane of this._renderers) {
@@ -454,8 +518,9 @@ var LibraryThumbnails = class LibraryThumbnails {
             else {
               if (!result) {
                 result = await this._render(job, lane);
-                // A file that cannot have a preview is an answer, not an error.
-                if (result?.failure) { ({ failure, remember = false } = result); result = null; }
+                // A file that cannot have a preview is an answer, not an error, and
+                // it is kept: the file is not opened again until it changes.
+                if (result?.failure) { failure = String(result.failure); remember = true; result = null; }
                 else if (result && this._eligible(job.generation, null, false)) {
                   result = await this._writeDisk(job, result) || this._tierResult(job, result);
                 }
@@ -485,6 +550,13 @@ var LibraryThumbnails = class LibraryThumbnails {
     }
   }
 
+  // Draw one job in a lane. Resolves to {src, width, height, attachmentID},
+  // with small when a reduced copy was made, to {failure} when the file cannot
+  // have a preview (the caller remembers that), or to null when the job is no
+  // longer wanted. Rejects on an error, when the lane is
+  // told to stop (lane.abortActive) and after thirty seconds of work; the
+  // document of the lane is then thrown away, since nobody knows what state it
+  // is in.
   async _render(job, lane) {
     let timer;
     let stopped = false;
@@ -496,13 +568,23 @@ var LibraryThumbnails = class LibraryThumbnails {
     const output = job.large ? { type: this.diskFormat === "webp" ? "image/webp" : "image/png", quality: 0.9 }
       : { ...(this.diskFormat === "webp" ? { type: "image/webp", quality: this.quality } : {}),
         ...(this.smallSize ? { smallSize: this.smallSize } : {}) };
+    // Wins the race below when the lane is told to stop or the time is up.
+    // The thirty seconds run from the call of arm().
+    let arm;
     const watchdog = new Promise((_, reject) => {
       lane.abortActive = () => { stopped = true; reject(new Error("Thumbnail render cancelled")); };
-      timer = this.window.setTimeout(() => {
-        stopped = true;
-        reject(new Error("Thumbnail render timed out"));
-      }, 30000);
+      arm = () => {
+        timer ??= this.window.setTimeout(() => {
+          stopped = true;
+          reject(new Error("Thumbnail render timed out"));
+        }, 30000);
+      };
     });
+    // Saved pages are drawn one at a time by their own renderer, each for up to
+    // some twenty-five seconds: a page waiting behind another is timed from its
+    // turn, which that renderer announces. Everything else is timed from now.
+    const waitsForTurn = /^(?:text\/html|application\/xhtml\+xml)$/.test(job.mime);
+    if (!waitsForTurn) arm();
     try {
       return await Promise.race([
         watchdog,
@@ -512,7 +594,7 @@ var LibraryThumbnails = class LibraryThumbnails {
           let bytes, mime = job.mime;
           if (/^(?:text\/html|application\/xhtml\+xml)$/.test(mime)) {
             // A saved web page is drawn by its own renderer, scripts and network off.
-            const drawn = await this.snapshots?.render({ path: job.path, size, ...output, eligible });
+            const drawn = await this.snapshots?.render({ path: job.path, size, ...output, eligible, onStart: arm });
             if (!eligible()) return null;
             if (!drawn?.src) return { failure: drawn?.failure || "failed" };
             return { src: String(drawn.src), width: Number(drawn.width), height: Number(drawn.height),
@@ -524,9 +606,14 @@ var LibraryThumbnails = class LibraryThumbnails {
             if (!cover) return { failure: "noCover" };
             ({ bytes, mime } = cover);
           }
+          // The hidden document of the lane. Its objects are reached through
+          // wrappedJSObject and the options are copied into it with cloneInto: Gecko
+          // keeps the scripts of the two documents apart.
           const rendererWindow = await this._getRenderer(lane);
           if (!eligible()) return null;
           const renderer = rendererWindow.wrappedJSObject.LibraryThumbnailRenderer;
+          // A renderer that can read the file itself is given its path; otherwise
+          // the bytes are read here and copied over.
           const localPDF = mime === "application/pdf" && renderer.supportsLocalPDFRange === true;
           if (!bytes && !localPDF) bytes = await IOUtils.read(job.path);
           if (!eligible()) return null;
@@ -542,8 +629,7 @@ var LibraryThumbnails = class LibraryThumbnails {
           if (!eligible()) return null;
           if (!result) return { failure: "failed" };
           // Copy primitives out of the renderer realm before destroying/replacing it.
-          // The renderer read the whole file to say so: keep that answer.
-          if (result.failure) return { failure: String(result.failure), remember: true };
+          if (result.failure) return { failure: String(result.failure) };
           if (Number(result.pages) > 0) this._pageCounts.set(job.attachmentID, Number(result.pages));
           // A page past the end of the document was replaced by its last page.
           if (Number(result.page) > 0 && job.info) job.info = { ...job.info, page: Number(result.page) };
@@ -569,6 +655,11 @@ var LibraryThumbnails = class LibraryThumbnails {
     }
   }
 
+  // The window of the lane's hidden document, created at the first use: a
+  // <browser> added to the main window, far off screen, that loads
+  // thumbnail-renderer.html. Resolves once that page has defined
+  // LibraryThumbnailRenderer; rejects if the page loaded without it, which
+  // means that Zotero's PDF.js is not where it was.
   _getRenderer(lane) {
     if (lane.promise) return lane.promise;
     lane.promise = new Promise((resolve, reject) => {
@@ -605,17 +696,32 @@ var LibraryThumbnails = class LibraryThumbnails {
     return lane.promise;
   }
 
+  // The cache file of a key: a digest of the key and of the size of previews,
+  // with the extension of the cache's format. Null without a cache folder.
   _diskPath(key) {
     if (!this._diskDirectory) return null;
     // The reduced copy sits beside the full one, under the same name.
     const small = key.endsWith("|s");
     const digest = this.Zotero.Utilities.Internal.md5(`v2|${this.previewSize}x${this.previewSize}|`
       + (small ? key.slice(0, -2) : key));
-    return this._diskDirectory + "/" + digest + (small ? ".s." : ".") + this.diskFormat;
+    return PathUtils.join(this._diskDirectory, digest + (small ? ".s." : ".") + this.diskFormat);
   }
 
+  // The cache on disk failed: a full disk, a folder removed while Zotero runs.
+  // Previews live in memory for a minute; then the folder is made again and
+  // the disk is tried again, instead of staying switched off until Zotero is
+  // restarted.
+  _pauseDisk(error) {
+    this._diskReady = null;
+    this._diskPausedUntil = Date.now() + 60000;
+    this._log(error);
+  }
+
+  // Create the cache folder, once. Resolves to false when there is none to use,
+  // when it cannot be created, or while the cache is paused after a failure:
+  // previews then live in memory only.
   async _ensureDisk() {
-    if (!this._diskDirectory || this._diskDisabled) return false;
+    if (!this._diskDirectory || Date.now() < this._diskPausedUntil) return false;
     if (!this._diskReady) {
       this._diskReady = IOUtils.makeDirectory(this._diskDirectory, {
         ignoreExisting: true, createAncestors: true, permissions: 0o700
@@ -628,8 +734,7 @@ var LibraryThumbnails = class LibraryThumbnails {
         }
         return true;
       }).catch(error => {
-        this._diskDisabled = true;
-        this._log(error);
+        this._pauseDisk(error);
         return false;
       });
     }
@@ -678,6 +783,8 @@ var LibraryThumbnails = class LibraryThumbnails {
     return bytes && bytes.length <= this._maxPNGBytes ? this._dimensions(bytes) : null;
   }
 
+  // Bytes as a data URL in the cache's format, for when the address of the
+  // file cannot be had.
   _dataURL(bytes) {
     let binary = "";
     for (let offset = 0; offset < bytes.length; offset += 32768) {
@@ -700,6 +807,9 @@ var LibraryThumbnails = class LibraryThumbnails {
     return bytes;
   }
 
+  // The answer that points at a file of the cache: its address, followed by
+  // the date of the file so that a file written again is loaded again, and the
+  // size and date that get() compares later.
   _diskResult(job, dimensions, stat) {
     const src = this.Zotero.File?.pathToFileURI?.(this._diskPath(job.key));
     return src ? { src: src + "?v=" + stat.lastModified, width: dimensions.width, height: dimensions.height,
@@ -713,6 +823,9 @@ var LibraryThumbnails = class LibraryThumbnails {
     return { src: chosen.src, width: chosen.width, height: chosen.height, attachmentID: job.attachmentID };
   }
 
+  // Note that an item has its answer: the key that served it, so that peek()
+  // and get() find it again, and its status. A preview is announced through
+  // onReady, which is how the grid learns its shape.
   _rememberReady(job, result, failure = null) {
     this._ready.set(job.requestedItemID, { key: job.key, attachmentID: job.attachmentID,
       diskResult: result?.src.startsWith("file:") ? result : null });
@@ -726,6 +839,8 @@ var LibraryThumbnails = class LibraryThumbnails {
     }
   }
 
+  // Look for the preview of a job in the cache on disk. Resolves to the answer
+  // or to null; a file that is not a preview is removed.
   async _readDisk(job) {
     if (!(await this._ensureDisk())) return null;
     const path = this._diskPath(job.key);
@@ -759,6 +874,10 @@ var LibraryThumbnails = class LibraryThumbnails {
     }
   }
 
+  // Keep a preview just drawn on disk, in both sizes when there are two.
+  // Resolves to the answer that points at the file of the size asked for, or
+  // to undefined when nothing was written: the caller then answers with the
+  // data URL. A write that fails pauses the disk cache: see _pauseDisk().
   async _writeDisk(job, result) {
     if (!(await this._ensureDisk())) return;
     const bytes = this._decoded(result.src);
@@ -792,12 +911,11 @@ var LibraryThumbnails = class LibraryThumbnails {
       }
       return this._diskResult(job, result, await IOUtils.stat(path));
     }
-    catch (error) {
-      this._diskDisabled = true;
-      this._log(error);
-    }
+    catch (error) { this._pauseDisk(error); }
   }
 
+  // Prune a second from now. Requests made meanwhile count as one; a request
+  // made during a prune runs another one afterwards.
   _scheduleDiskPrune() {
     if (this._destroyed) return;
     if (this._prunePromise) { this._pruneDirty = true; return; }
@@ -812,8 +930,12 @@ var LibraryThumbnails = class LibraryThumbnails {
     }, 1000);
   }
 
+  // Bring the cache on disk within its limits by removing the previews used
+  // least recently, a preview being its two files together. Temporary files
+  // abandoned for more than a day go too. With no limit, only those are sought.
+  // Files are known by their names, which follow "/" or, on Windows, "\".
   async _pruneDisk() {
-    if (!this._diskDirectory || this._diskDisabled || this._destroyed) return;
+    if (!this._diskDirectory || Date.now() < this._diskPausedUntil || this._destroyed) return;
     const limited = Number.isFinite(this.maxDiskEntries) || Number.isFinite(this.maxDiskBytes);
     const children = (await IOUtils.getChildren(this._diskDirectory))
       .filter(path => limited || path.endsWith(".tmp"));
@@ -824,7 +946,7 @@ var LibraryThumbnails = class LibraryThumbnails {
     // pre-existing cache cannot monopolize the Zotero window's event loop.
     for (let offset = 0; offset < children.length && !this._destroyed; offset += 32) {
       const batch = children.slice(offset, offset + 32)
-        .filter(path => /\/[0-9a-f]{32}(?:\.s)?\.(?:png|webp)(?:\.[a-z0-9]+\.tmp)?$/.test(path));
+        .filter(path => /[\\/][0-9a-f]{32}(?:\.s)?\.(?:png|webp)(?:\.[a-z0-9]+\.tmp)?$/.test(path));
       const stats = await Promise.all(batch.map(async path => {
         try { return { path, ...(await IOUtils.stat(path)) }; } catch (_) { return null; }
       }));
@@ -837,7 +959,7 @@ var LibraryThumbnails = class LibraryThumbnails {
           }
         }
         else {
-          const name = file.path.match(/\/([0-9a-f]{32})(?:\.s)?\.(?:png|webp)$/)[1];
+          const name = file.path.match(/[\\/]([0-9a-f]{32})(?:\.s)?\.(?:png|webp)$/)[1];
           const preview = previews.get(name) || { paths: [], size: 0, lastModified: 0 };
           preview.paths.push(file.path);
           preview.size += file.size;
@@ -871,7 +993,7 @@ var LibraryThumbnails = class LibraryThumbnails {
     try { children = await IOUtils.getChildren(this._diskDirectory); } catch (_) {}
     for (let offset = 0; offset < children.length && !this._destroyed; offset += 64) {
       const sizes = await Promise.all(children.slice(offset, offset + 64).map(async path => {
-        const match = path.match(/\/([0-9a-f]{32})(?:\.s)?\.(?:png|webp)$/);
+        const match = path.match(/[\\/]([0-9a-f]{32})(?:\.s)?\.(?:png|webp)$/);
         if (!match) return 0;
         try { const { size } = await IOUtils.stat(path); names.add(match[1]); return size; } catch (_) { return 0; }
       }));
@@ -888,7 +1010,7 @@ var LibraryThumbnails = class LibraryThumbnails {
     try { children = await IOUtils.getChildren(this._diskDirectory); } catch (_) {}
     for (let offset = 0; offset < children.length; offset += 64) {
       await Promise.all(children.slice(offset, offset + 64)
-        .filter(path => /\/[0-9a-f]{32}(?:\.s)?\.(?:png|webp)(?:\.[a-z0-9]+\.tmp)?$/.test(path))
+        .filter(path => /[\\/][0-9a-f]{32}(?:\.s)?\.(?:png|webp)(?:\.[a-z0-9]+\.tmp)?$/.test(path))
         .map(path => IOUtils.remove(path, { ignoreAbsent: true }).catch(() => {})));
     }
   }
@@ -917,18 +1039,23 @@ var LibraryThumbnails = class LibraryThumbnails {
     this._prepareSoon(500);
   }
 
+  // Stop making previews ahead.
   stopPreparing() {
     this._prepare = null;
     this.window.clearTimeout(this._prepareTimer);
     this._prepareTimer = null;
   }
 
+  // Take the next step of the preparation after a delay.
   _prepareSoon(delay) {
     if (this._destroyed || !this._prepare) return;
     this.window.clearTimeout(this._prepareTimer);
     this._prepareTimer = this.window.setTimeout(() => { this._prepareTimer = null; this._prepareStep(); }, delay);
   }
 
+  // One step: the next item of the list that has no answer yet is asked for,
+  // in the background. The step is put off by a second while the grid has
+  // work waiting or the person is at the keyboard.
   async _prepareStep() {
     const run = this._prepare;
     if (!run || this._destroyed || this._preparing) return;
@@ -948,11 +1075,17 @@ var LibraryThumbnails = class LibraryThumbnails {
     }
     catch (_) {}
     finally { this._preparing = false; }
-    if (this._prepare !== run) return;
+    // Another list was handed over while this preview was being drawn, and its
+    // own first step, finding this one at work, gave up: it is started here.
+    if (this._prepare !== run) return this._prepareSoon(40);
     try { run.onPrepare?.({ done: run.index, total: run.items.length }); } catch (_) {}
     this._prepareSoon(waited ? 40 : 0);
   }
 
+  // Keep an answer in memory under its key, the most recent last, within the
+  // limits on entries and on bytes (the length of src, which is what a data
+  // URL weighs). A null result with a failure remembers that the file has no
+  // preview, so that it is not drawn again.
   _remember(key, result, attachmentID, failure = null) {
     const bytes = result ? result.src.length * 2 : 0;
     if (bytes > this.maxCacheBytes) return;
@@ -967,6 +1100,7 @@ var LibraryThumbnails = class LibraryThumbnails {
     }
   }
 
+  // Drop a key from memory, and with it the items it served.
   _forget(key) {
     const value = this._cache.get(key);
     if (value) this._cacheBytes -= value.bytes;
@@ -976,6 +1110,8 @@ var LibraryThumbnails = class LibraryThumbnails {
     }
   }
 
+  // Forget everything known about an item or an attachment, by its ID: called
+  // when it is deleted, and when what it previews has changed.
   invalidate(itemID) {
     for (const [key, value] of this._cache) {
       if (value.attachmentID === Number(itemID)) {
@@ -995,9 +1131,12 @@ var LibraryThumbnails = class LibraryThumbnails {
   setDiskLimit(entries) {
     if (entries === this.maxDiskEntries) return;
     this.maxDiskEntries = entries;
-    if (this._diskReady && !this._diskDisabled) this._scheduleDiskPrune();
+    if (this._diskReady && Date.now() >= this._diskPausedUntil) this._scheduleDiskPrune();
   }
 
+  // The list of items was replaced: drop everything queued, answer null to
+  // those who asked, and stop the renders in progress. The answers already
+  // remembered stay.
   clearQueue() {
     this.stopPreparing();
     this._generation++;
@@ -1006,6 +1145,8 @@ var LibraryThumbnails = class LibraryThumbnails {
     for (const lane of this._renderers) lane.abortActive?.();
   }
 
+  // Forget also every answer, status and page count held in memory. The cache
+  // on disk is not touched.
   clear() {
     this.clearQueue();
     this._cache.clear();
@@ -1015,6 +1156,8 @@ var LibraryThumbnails = class LibraryThumbnails {
     this._pageCounts.clear();
   }
 
+  // Throw away the hidden document of a lane, cancelling what it was doing;
+  // the next job creates another.
   _resetRenderer(lane) {
     lane.cancelLoad?.();
     try { lane.browser?.contentWindow?.wrappedJSObject?.LibraryThumbnailRenderer?.cancel(); }
@@ -1024,6 +1167,8 @@ var LibraryThumbnails = class LibraryThumbnails {
     lane.promise = null;
   }
 
+  // The window closes or the plugin stops: nothing more is drawn, and the
+  // hidden documents are removed. Safe to call twice.
   destroy() {
     if (this._destroyed) return;
     this._destroyed = true;
@@ -1036,6 +1181,8 @@ var LibraryThumbnails = class LibraryThumbnails {
     try { this.snapshots?.destroy?.(); } catch (_) {}
   }
 
+  // Errors go to Zotero's debug output, not to its error console: a preview
+  // that fails is an ordinary event. A cancellation is not an error.
   _log(error) {
     if (!this._destroyed && error?.message !== "Thumbnail render cancelled") {
       this.Zotero.debug(`[Library Icon View] ${error?.message || error}`);

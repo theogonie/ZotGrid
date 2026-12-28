@@ -1,3 +1,5 @@
+// What changed between Zotero 9 and 10 for the grid (grid.js): several collections
+// selected at once, read-only contexts, the rows used for tagging, dragging and deleting.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

@@ -1,3 +1,7 @@
+// What keeps the grid fast and steady (grid.js): one draw per frame, cards and decoded
+// images reused within bounds, the same card kept in place while zooming, resizing or
+// hiding titles, the saved size and mode restored, and a list that is drawn again after
+// a draw that failed.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -20,10 +24,12 @@ function fixture({ width = 900, height = 600, count = 1000, prefs = {} } = {}) {
     setTimeout() { return 1; }, clearTimeout() {}, clearInterval() {},
     matchMedia() { return { matches: false }; }
   };
+  // What Zotero's list holds, for the tests that go through refresh().
+  class Item { constructor(id) { this.id = id; } }
   const scope = vm.createContext({ LibraryGridModel: model, LibraryIconStrings: strings,
-    Zotero: { Prefs: { get: name => prefs.get(name), set: (name, value) => { prefs.set(name, value); } }, debug() {} },
+    Zotero: { Item, Prefs: { get: name => prefs.get(name), set: (name, value) => { prefs.set(name, value); } }, debug() {} },
     Components: { interfaces: { nsIImageLoadingContent: { CURRENT_REQUEST: 0 } } },
-    LibraryThumbnails: class { peek() {} destroy() {} setVisibleItems() { stats.visibleUpdates++; } }
+    LibraryThumbnails: class { peek() {} destroy() {} clearQueue() {} setVisibleItems() { stats.visibleUpdates++; } }
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../grid.js"), "utf8"), scope);
   const controller = new scope.LibraryIconView(window, "file:///plugin/");
@@ -65,7 +71,7 @@ function fixture({ width = 900, height = 600, count = 1000, prefs = {} } = {}) {
   };
   controller.updateCard = card => { card._previewEpoch = controller.previewEpoch; };
   controller.loadThumbnail = card => { stats.previews++; stats.previewIDs.push(card._itemID); card._previewReady = true; };
-  return { controller, stats, window, frames, prefs, flushFrame() {
+  return { controller, stats, window, frames, prefs, Item, flushFrame() {
     const callbacks = [...frames.values()]; frames.clear();
     for (const callback of callbacks) callback();
   } };
@@ -638,4 +644,71 @@ test("a card carries its title and metadata in the caption, tooltip, and placeho
   assert.equal(card._meta.textContent, "");
   assert.equal(card._placeholderTitle.textContent, "Swimming");
   assert.equal(card._previewReady, false);
+});
+
+// A stand-in for Zotero's list, whose rows the test replaces.
+function listed(controller, window, rows = []) {
+  const binding = { addListener() {}, removeListener() {} };
+  const list = { rows, view: { onRefresh: binding, onSelect: binding, collectionTreeRow: { id: "C1" },
+    getSortedItems: () => list.rows, getSelectedItems: () => [] } };
+  window.ZoteroPane = { itemsView: list.view };
+  controller.count = {};
+  return list;
+}
+
+test("an empty wall takes the items that arrive while its tab is in the background", () => {
+  const { controller, window, flushFrame, Item } = fixture({ count: 0,
+    prefs: { "libraryIconView.showTitles": false, "libraryIconView.wall": true } });
+  const list = listed(controller, window);
+  controller.refresh();
+  assert.deepEqual([controller.layout.wall, controller.layout.rows.length], [true, 0]);
+  controller.empty.remove = () => {};
+  // The tab goes to the background, where the pane has no size, and items arrive there.
+  Object.assign(controller.viewport, { clientWidth: 0, clientHeight: 0 });
+  list.rows = [new Item(1), new Item(2), new Item(3)];
+  controller.refresh(true);
+  assert.doesNotThrow(() => controller.refresh(true), "a second change announced in the background");
+  assert.doesNotThrow(() => controller.setSize(300), "the size changed from another tab");
+  assert.equal(controller.cards.size, 0);
+  // Back in front: the pane has its size again, which the grid hears as a change of size.
+  Object.assign(controller.viewport, { clientWidth: 900, clientHeight: 600 });
+  assert.doesNotThrow(() => controller.scheduleRender({ preserveAnchor: true, animate: true }));
+  flushFrame();
+  assert.deepEqual([...controller.cards.keys()], [1, 2, 3]);
+});
+
+test("a list that could not be drawn is drawn at the next refresh, forced or not", () => {
+  const { controller, window, Item } = fixture({ count: 0 });
+  const list = listed(controller, window, [new Item(1), new Item(2)]);
+  const createCard = controller.createCard;
+  let broken = true;
+  controller.createCard = item => {
+    if (broken) throw new Error("no card");
+    return createCard(item);
+  };
+  assert.throws(() => controller.refresh(), /no card/);
+  assert.equal(controller.cards.size, 0);
+  broken = false;
+  controller.refresh();
+  assert.deepEqual([...controller.cards.keys()], [1, 2], "the same list is not taken as drawn");
+  const drawn = controller.previewEpoch;
+  controller.refresh();
+  assert.equal(controller.previewEpoch, drawn, "once drawn, the same list is left alone");
+});
+
+test("the size of the copies asked for follows the density of the screen the window is on", () => {
+  const { controller, window } = fixture();
+  const tiers = [];
+  Object.assign(controller.engine, { tier: "large", setTier(tier) { this.tier = tier; tiers.push(tier); } });
+  window.devicePixelRatio = 1;
+  controller.updateTier();
+  assert.deepEqual(tiers, ["small"], "cells of 172 px on an ordinary screen are served by the reduced copy");
+  const epoch = controller.previewEpoch;
+  // The window is moved to a screen twice as dense; nothing else changes. The poll notices.
+  window.devicePixelRatio = 2;
+  controller.pollView();
+  assert.deepEqual(tiers, ["small", "large"]);
+  assert.equal(controller.previewEpoch, epoch + 1, "every card asks for the other copy");
+  controller.pollView();
+  assert.deepEqual(tiers, ["small", "large"], "and nothing more while the screen stays the same");
 });

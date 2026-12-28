@@ -1,3 +1,5 @@
+// The space bar handed to the QuickLook plugin when it is installed (grid.js), and the
+// keys that must not be forwarded.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

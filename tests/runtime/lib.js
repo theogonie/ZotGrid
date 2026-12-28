@@ -2,9 +2,16 @@
 // What every check uses. Each check file is the body of an async function that ends with
 // "return results;". Given by the runner: Zotero, win (the main window), ROOT (the temporary
 // folder), XPI, VERSION, PLUGIN_ID, PLUGIN_NAME, FILES (the made-up files, by name), CAPTURES,
-// BENCH and REPO.
+// BENCH and REPO, SERVER and APART (the ports of the two counting servers), HITS and
+// APART_HITS (their logs), PREVIOUS (an earlier package) and GALLERY (the files of the
+// README's pictures). Many helpers read the private fields that grid.js keeps on its
+// controller and on its cards (_title, _preview, _previewReady…): renaming one there breaks
+// the checks, not the plugin.
+// The document of the main window, and the outcome of the checks: [label, passed, detail].
 const doc = win.document;
 const results = [];
+// Record one check. detail is shown only when the check fails; it is a text, or anything
+// JSON can write.
 const check = (label, passed, detail) => {
   let text = "";
   if (!passed) {
@@ -13,8 +20,12 @@ const check = (label, passed, detail) => {
   }
   results.push([label, !!passed, text]);
 };
+// A check that two values are equal once written as JSON.
 const same = (label, actual, expected) => check(label, JSON.stringify(actual) === JSON.stringify(expected), { actual, expected });
+// Wait, on the timers of the main window.
 const sleep = ms => new Promise(resolve => win.setTimeout(resolve, ms));
+// Call test() every 25 ms until it returns something true, and return that; after ms
+// milliseconds, return what a last call gives, true or not.
 const until = async (test, ms = 8000) => {
   for (let end = Date.now() + ms; Date.now() < end; await sleep(25)) {
     let value = await test();
@@ -22,6 +33,7 @@ const until = async (test, ms = 8000) => {
   }
   return await test();
 };
+// The next time the main window is painted.
 const frame = () => new Promise(resolve => win.requestAnimationFrame(() => resolve()));
 const userLibrary = Zotero.Libraries.userLibraryID;
 // The grid's controller in the main window, once the plugin runs.
@@ -70,6 +82,8 @@ const errors = () => {
 };
 
 // ---- The library ----
+// A new item of the personal library, saved: its type and title and, as wanted, the last
+// name of a creator, a date, other fields, collections (IDs) and tags.
 const newItem = async (type, title, { creator, date, fields = {}, collections = [], tags = [] } = {}) => {
   let item = new Zotero.Item(type);
   item.libraryID = userLibrary;
@@ -87,6 +101,7 @@ const newItem = async (type, title, { creator, date, fields = {}, collections = 
 // A file copied into Zotero's storage, under a parent item or alone.
 const attach = (file, parent, options = {}) => Zotero.Attachments.importFromFile({
   file, ...(parent ? { parentItemID: parent.id } : { libraryID: userLibrary }), ...options });
+// A new, empty collection at the top of the personal library.
 const newCollection = async name => {
   let collection = new Zotero.Collection();
   collection.libraryID = userLibrary;
@@ -123,20 +138,25 @@ const mounted = () => {
   let order = new Map(ctl().items.map((item, index) => [item.id, index]));
   return [...ctl().cards.entries()].sort((a, b) => order.get(a[0]) - order.get(b[0])).map(([, card]) => card);
 };
+// The mounted card with this title; undefined when it is not on screen.
 const cardOf = title => mounted().find(card => card._title.textContent === title);
+// Whether a card shows a picture and not a placeholder.
 const hasImage = card => !!card?._preview.querySelector("img");
 // Every mounted card has its answer: an image or a placeholder that says why.
 const settled = (ms = 30000) => until(() => {
   let cards = mounted();
   return cards.length && cards.every(card => card._previewReady) ? true : false;
 }, ms);
+// What a card shows, in words, for the detail of a failed check.
 const describe = card => !card ? "no such card" : ({ title: card._title.textContent, image: hasImage(card),
   kind: card._placeholderKind?.textContent || "", status: card._placeholder?.lastChild?.textContent || "", tooltip: card.title });
 
 // ---- Pictures and keys ----
+// Write a picture of an element, or of the whole window, as a PNG file, in device pixels.
+// It works without a window on screen: Gecko paints into a bitmap. Returns the path.
 const snapshot = async (path, element) => {
   // The window of the element: Zotero's main window, or its settings.
-  let owner = element?.ownerGlobal || win;
+  let owner = element?.ownerDocument?.defaultView || win;
   let rect = element ? element.getBoundingClientRect() : { x: 0, y: 0, width: owner.innerWidth, height: owner.innerHeight };
   let bitmap = await owner.browsingContext.currentWindowGlobal.drawSnapshot(
     new owner.DOMRect(rect.x, rect.y, rect.width, rect.height), owner.devicePixelRatio, "white");
@@ -190,6 +210,8 @@ const colourAt = async (source, x, y) => {
   context.drawImage(image, 0, 0);
   return Array.from(context.getImageData(Math.floor(image.naturalWidth * x), Math.floor(image.naturalHeight * y), 1, 1).data).slice(0, 3);
 };
+// Whether two colours differ by no more than tolerance on each channel: previews are
+// stored with some loss.
 const near = (colour, wanted, tolerance = 10) => colour.every((value, index) => Math.abs(value - wanted[index]) <= tolerance);
 // What the counting server of the runner has received so far.
 const hits = async () => (await IOUtils.readUTF8(HITS)).split("\n").filter(Boolean);
@@ -228,7 +250,10 @@ const zoteroPreview = {
   asked: () => [...(Zotero.__zotgridPreviewAsked || [])]
 };
 zoteroPreview.off();
+// Whether an item is a saved web page: an HTML or XHTML file.
 const savedPage = item => !!item?.isAttachment?.() && /^(text\/html|application\/xhtml\+xml)$/.test(item.attachmentContentType || "");
+// The stand-in for Zotero's indexing: saved pages are left out and noted, the other files
+// go on to Zotero's own function.
 const zoteroIndexing = {
   off() {
     if (Zotero.FullText.indexItems.own) return;
@@ -301,6 +326,7 @@ if (!Zotero.__zotgridRequests) {
 }
 zoteroIndexing.off();
 {
+  // The plugin's side of that log: the private _render of its page renderer is wrapped, once.
   let pages = win.ZoteroIconView?.pageRenderer;
   if (pages && !pages.__witnessed) {
     pages.__witnessed = true;
@@ -315,5 +341,7 @@ zoteroIndexing.off();
     };
   }
 }
+// The titles of the items selected in Zotero's own view, sorted.
 const selectedTitles = () => win.ZoteroPane.itemsView.getSelectedItems().map(item => item.getDisplayTitle()).sort();
+// The middle value of a list of numbers; the upper of the two middle ones when their count is even.
 const median = values => { let sorted = [...values].sort((a, b) => a - b); return sorted[Math.floor(sorted.length / 2)]; };

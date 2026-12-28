@@ -1,3 +1,5 @@
+// The texts of the interface (strings.js): which language is chosen, the same keys and
+// placeholders in both, and plurals.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const strings = require("../strings.js");
@@ -33,4 +35,16 @@ test("counts follow each language's plural rule and values fill their placeholde
   assert.equal(fr("kindFileType", "CSV"), "Fichier CSV");
   assert.equal(en("pagePromptOf"), "Page of the PDF to show as its preview (1 to {0}):", "a missing value leaves its placeholder");
   assert.equal(fr("noSuchText"), "noSuchText", "an unknown key is returned unchanged");
+});
+
+test("the help texts name the key they are given: ⌘ on a Mac, Ctrl elsewhere", () => {
+  for (const locale of ["en-US", "fr-FR"]) {
+    const t = strings.for(locale);
+    for (const key of ["zoomTitle", "help"]) {
+      assert.ok(t(key, "Ctrl").includes("Ctrl") && !/⌘|\{0\}/.test(t(key, "Ctrl")), locale + " " + key);
+      assert.ok(t(key, "⌘").includes("⌘") && !/Ctrl|\{0\}/.test(t(key, "⌘")), locale + " " + key);
+    }
+  }
+  assert.equal(strings.for("en-US")("zoomTitle", "Ctrl"), "Thumbnail size · pinch or Ctrl-scroll over the grid to zoom");
+  assert.equal(strings.for("fr-FR")("zoomTitle", "Ctrl"), "Taille des vignettes · pincez ou défilez avec Ctrl sur la grille pour zoomer");
 });

@@ -1,3 +1,6 @@
+// The hidden document that draws PDFs and images (thumbnail-renderer.js): its frame
+// scheduler, PDF.js documents and workers released, files read by ranges, the page chosen,
+// the answers for protected or damaged files, and the encoding of previews.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

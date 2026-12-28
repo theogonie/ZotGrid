@@ -61,14 +61,16 @@ same("each one", state(), [false, false, true]);
 ctl().button.click();
 same("the last choice is the default at the next start", Zotero.Prefs.get("libraryIconView.enabled"), true);
 // Choices pile up over the years: the setting must stay small, as Zotero's engine asks of a preference.
+// The setting is what is read before a choice is written, since another grid may have added to it:
+// it is filled here to just under 4 KiB, past which Zotero's engine itself logs a warning.
 let many = {};
-for (let index = 0; index < 600; index++) many["C" + (90000 + index)] = index % 2 === 0;
-ctl().modes = many;
+for (let index = 0; index < 270; index++) many["C" + (90000 + index)] = index % 2 === 0;
+Zotero.Prefs.set("libraryIconView.viewModes", JSON.stringify(many));
 ctl().button.click();
 ctl().button.click();
 let kept = Zotero.Prefs.get("libraryIconView.viewModes");
-check("the setting stays under 4 KiB, the oldest choices dropped first", kept.length < 4096 && kept.length > 3000
-  && ("C" + first.id) in JSON.parse(kept) && "C90599" in JSON.parse(kept) && !("C90000" in JSON.parse(kept)), [kept.length, Object.keys(JSON.parse(kept)).length]);
+check("the setting stays well under 4 KiB, the oldest choices dropped first", kept.length <= 3600 && kept.length > 3000
+  && ("C" + first.id) in JSON.parse(kept) && "C90269" in JSON.parse(kept) && !("C90000" in JSON.parse(kept)), [JSON.stringify(many).length, kept.length, Object.keys(JSON.parse(kept)).length]);
 Zotero.Prefs.set("libraryIconView.viewModes", "{}");
 ctl().modes = {};
 if (!ctl().enabled) ctl().toggle();

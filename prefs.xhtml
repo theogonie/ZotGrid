@@ -1,5 +1,14 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- The ZotGrid page of Zotero's settings, registered by bootstrap.js. Zotero
+     inserts this fragment into its settings window, where the XUL elements and
+     the html: prefix are known. An element with a preference attribute is tied
+     by Zotero to the preference of that name: it is read and written without
+     any code here. prefs-pane.js does the rest: it writes the text of every
+     element that has a data-ziv-text attribute (a key of strings.js), and
+     handles the controls that are not a plain preference. -->
 <vbox id="ziv-prefs">
+  <!-- Display. The four boxes of "Under each card" share one preference, a list
+       of names, which prefs-pane.js reads and writes. -->
   <groupbox>
     <label><html:h2 data-ziv-text="prefDisplay"/></label>
     <label data-ziv-text="underCard"/>
@@ -13,6 +22,7 @@
     <checkbox preference="extensions.zotero.libraryIconView.hideNoPreview" data-ziv-text="hideMissing" native="true"/>
     <checkbox preference="extensions.zotero.libraryIconView.perCollection" data-ziv-text="prefPerCollection" native="true"/>
   </groupbox>
+  <!-- Previews: saved web pages, previews made ahead, covers from Open Library. -->
   <groupbox>
     <label><html:h2 data-ziv-text="prefPreviews"/></label>
     <checkbox preference="extensions.zotero.libraryIconView.snapshots" data-ziv-text="prefSnapshots" native="true"/>
@@ -20,6 +30,8 @@
     <checkbox id="ziv-prefs-online" preference="extensions.zotero.libraryIconView.onlineCovers" data-ziv-text="prefOnline" native="true"/>
     <description data-ziv-text="prefOnlineHelp"/>
   </groupbox>
+  <!-- Cache: the number of previews kept, what is on disk now (written by
+       prefs-pane.js), and the button that empties it. -->
   <groupbox>
     <label><html:h2 data-ziv-text="prefCache"/></label>
     <hbox align="center">
@@ -32,6 +44,8 @@
       <label id="ziv-prefs-usage" value="" style="margin-inline-start: 10px;"/>
     </hbox>
   </groupbox>
+  <!-- Keyboard: the closer look, Zotero7QuickLook, and the letter of the
+       shortcut for list or grid, which prefs-pane.js keeps to one capital. -->
   <groupbox>
     <label><html:h2 data-ziv-text="prefKeyboard"/></label>
     <checkbox preference="extensions.zotero.libraryIconView.viewer" data-ziv-text="prefViewer" native="true"/>

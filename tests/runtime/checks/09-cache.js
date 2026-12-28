@@ -56,7 +56,10 @@ await settled();
 let shown = known();
 check("the window shows only some of the 30 cards", mounted().length < 30 && shown < 30 && shown >= 2, [mounted().length, shown]);
 await sleep(3500);
-same("while someone is at the keyboard, nothing is made beyond what was shown", known(), shown);
+// What is made ahead is told by the place reached in the list handed to the engine: it has not moved. The
+// count of previews is not the measure: a card the window showed for a moment, before its new size
+// was in effect, is drawn like any other, and its preview may arrive after the others.
+same("while someone is at the keyboard, nothing is made ahead of what the window shows", engine._prepare ? engine._prepare.index : null, 0);
 // Nobody has touched anything for a minute.
 engine.idleTime = () => 60000;
 await until(() => known() === 30, 90000);
@@ -128,6 +131,12 @@ same("ticking one adds its line under the cards", [Zotero.Prefs.get("libraryIcon
 field("publication").click();
 await until(() => !ctl().fields.includes("publication"));
 same("and unticking removes it", [Zotero.Prefs.get("libraryIconView.captionFields"), ctl().lines], ["creator,year", 1]);
+// The options menu of the grid writes the same setting: the open page follows it.
+ctl().setFields(["creator", "year", "tags"]);
+await until(() => field("tags").checked);
+same("a kind chosen in the grid's own menu is ticked on the open page", ["creator", "year", "publication", "tags"].map(name => field(name).checked), [true, true, false, true]);
+ctl().setFields(["creator", "year"]);
+await until(() => !field("tags").checked);
 let limit = root.querySelector("#ziv-prefs-limit");
 same("the limit shows its value", limit.value, "2000");
 limit.value = "500";
@@ -159,6 +168,13 @@ await until(() => root.querySelector("#ziv-prefs-usage").getAttribute("value") =
 same("and the page says so", root.querySelector("#ziv-prefs-usage").getAttribute("value"), t("prefCacheUsage", 0, t("megabytes", "0")));
 check("the shapes of the previews are kept: they do not depend on the cache", await IOUtils.exists(ctl().ratiosPath()) || ctl().ratios.size > 0);
 settings.close();
+await until(() => settings.closed);
+// The page stops watching the setting when the settings close: a change made
+// afterwards must reach nothing that is gone.
+same("closing the settings logs no error", errors(), []);
+ctl().setFields(["creator", "year", "tags"]);
+ctl().setFields(["creator", "year"]);
+same("nor does a change made in the grid afterwards", errors(), []);
 ctl().toggle();
 await until(() => ctl().enabled);
 await settled();

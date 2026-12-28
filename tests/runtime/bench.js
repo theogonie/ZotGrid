@@ -3,11 +3,14 @@
 // The figures are returned as an object; nothing is asserted. The same script measures an
 // earlier package (--xpi), so what a version does not have is left out for it.
 const out = { items: BENCH.items, zotero: Zotero.version, plugin: VERSION };
+// Milliseconds on the window's clock, a number rounded to one decimal, and the memory of the
+// whole program as Gecko's own reporter counts it: all of it, and the decoded images.
 const now = () => win.performance.now();
 const round = value => Math.round(value * 10) / 10;
 const reporter = Cc["@mozilla.org/memory-reporter-manager;1"].getService(Ci.nsIMemoryReporterManager);
 const memory = () => ({ residentMB: round(reporter.residentFast / 1048576),
   imagesMB: round(reporter.imagesContentUsedUncompressed / 1048576) });
+// The same window for every run, so that the same number of cards fits on a screen.
 win.resizeTo(1400, 900);
 await sleep(300);
 
@@ -15,6 +18,8 @@ await sleep(300);
 let pdfs = Object.keys(BENCH.files).filter(name => name.endsWith(".pdf")).map(name => BENCH.files[name]);
 let pictures = Object.keys(BENCH.files).filter(name => name.endsWith(".png")).map(name => BENCH.files[name]);
 let articles = await newCollection("Articles"), images = await newCollection("Pictures");
+// Items are saved 250 at a time in one transaction. Their files are linked, not copied: a
+// few made-up files then stand for thousands of attachments.
 let started = now();
 const types = ["journalArticle", "book", "report", "bookSection", "thesis"];
 const surnames = ["Okafor", "Lindqvist", "Tanaka", "Moreau", "Singh", "Alvarez", "Novak", "Haddad", "Ivanova", "Castillo"];
@@ -49,6 +54,9 @@ Zotero.Prefs.set("libraryIconView.prepare", false);
 await sleep(300);
 out.memoryAtStart = memory();
 
+// The grid's controller. The measures reach into its private parts (the folder of the
+// cache, the pools of cards and images, the signature of the last draw) to put it back in
+// a known state; an earlier package may lack some of them.
 const c = ctl();
 const cacheFolder = c.engine._diskDirectory;
 // A preview is one file, or two since the reduced copy exists: both count in its weight.
@@ -64,7 +72,9 @@ const cacheState = async () => {
   }
   return { files, bytes, previews, kinds: [...kinds] };
 };
+// The same, as what a report shows: counts, formats, and kilobytes for each preview.
 const weight = state => ({ files: state.files, previews: state.previews, kinds: state.kinds, kBPerPreview: round(state.bytes / Math.max(1, state.previews) / 1024) });
+// Forget every preview, in memory and on disk, and every card: the next draw starts from nothing.
 const emptyCache = async () => {
   c.engine.clear();
   for (let id of [...c.previewImages.keys()]) c.forgetPreview(id);
@@ -83,6 +93,7 @@ const forgetMemory = () => {
   c.cards.clear();
   c.renderSignature = null;
 };
+// The mounted cards that are inside the viewport, without those kept ready around it.
 const visibleCards = () => {
   let top = c.viewport.getBoundingClientRect().top, bottom = top + c.viewport.clientHeight;
   return mounted().filter(card => { let r = card.getBoundingClientRect(); return r.bottom > top && r.top < bottom; });
@@ -94,6 +105,7 @@ const screenReady = async (ms = 120000) => {
   await frame();
   return now() - from;
 };
+// The size of the cards and whether titles are shown, from the top of the list.
 const configure = async (size, captions) => {
   c.setCaptions(captions);
   c.setSize(size);

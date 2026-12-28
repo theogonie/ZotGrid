@@ -23,6 +23,11 @@ typist()("j", { meta: true, shift: true });
 doc.getElementById("zotero-itemmenu").dispatchEvent(new win.Event("popupshowing"));
 await sleep(300);
 same("its shortcut does nothing any more", win.ZoteroIconView ?? null, null);
+// Gecko tells its observers of every request of the application. The plugin is among them only while it
+// draws a saved page, opened off screen: counted here with the plugin stopped, for the comparison below.
+const watchers = () => ["http-on-opening-request", "http-on-modify-request"].map(topic => [...Services.obs.enumerateObservers(topic)].length);
+const offScreen = () => [...doc.documentElement.children].filter(node => node.localName === "browser" && node.style.left === "-20000px").length;
+let quiet = watchers();
 await addon.enable();
 await until(() => ctl()?.root && ctl().viewport, 20000);
 await until(() => ctl().constructor.paneID);
@@ -31,6 +36,32 @@ same("exactly once", [doc.querySelectorAll("#ziv-root").length, doc.querySelecto
   doc.querySelectorAll("#ziv-options-menu").length, doc.querySelectorAll('link[href*="grid.css"]').length], [1, 1, 1, 1, 1]);
 same("its settings were kept", [ctl().size, ctl().fields], [190, ["creator", "year", "tags"]]);
 check("its page of the settings is registered again, once", Zotero.PreferencePanes.pluginPanes.filter(candidate => candidate.pluginID === PLUGIN_ID).length === 1);
+
+// ---- Stopped while a saved page is being drawn: nothing of the render stays behind ----
+// The pause between the load of the page and its picture is made longer, so that the stop falls within it.
+if (!ctl().enabled) ctl().toggle();
+let renderer = ctl().pageRenderer, plain = renderer._sleep.bind(renderer);
+renderer._sleep = delay => plain(delay === 300 ? 6000 : delay);
+let midway = await stock("Stopped midway", [["webpage", "Z Page being drawn", "page.html"]]);
+await show(midway.collection);
+let caught = await until(() => { let now = watchers(); return now[0] > quiet[0] && now[1] > quiet[1] && offScreen() === 1; }, 20000);
+check("a saved page is being drawn: its requests are watched, its page is open off screen", !!caught, [watchers(), quiet, offScreen()]);
+await addon.disable();
+await until(() => !win.ZoteroIconView && !doc.getElementById("ziv-root"));
+same("stopped meanwhile: no observer of requests and no page off screen stay behind", [watchers(), offScreen()], [quiet, 0]);
+// The render that was stopped would have taken its picture by now.
+await sleep(800);
+same("nor do they come back", [watchers(), offScreen()], [quiet, 0]);
+same("stopping in the middle of a render logs no error", errors(), []);
+await addon.enable();
+await until(() => ctl()?.root && ctl().viewport, 20000);
+await until(() => ctl().constructor.paneID);
+await show(midway.collection);
+if (!ctl().enabled) ctl().toggle();
+await settled();
+check("started again, the page is drawn", hasImage(cardOf("Z Page being drawn")), describe(cardOf("Z Page being drawn")));
+same("and the watch on its requests ended with the picture", [watchers(), offScreen()], [quiet, 0]);
+
 Zotero.Prefs.set("libraryIconView.size", 172);
 ctl().setFields(["creator", "year"]);
 same("no error is logged", errors(), []);

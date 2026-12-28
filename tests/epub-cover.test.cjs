@@ -1,3 +1,6 @@
+// The cover of an EPUB (epub-cover.js): which image is chosen, how its address inside the
+// archive is resolved, what is refused (outside resources, active SVG, oversized entries),
+// and that the archive is closed after a cancellation or a failure.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

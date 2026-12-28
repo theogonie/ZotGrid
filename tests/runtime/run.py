@@ -20,11 +20,17 @@ Every file used is made up by fixtures.py. Only the Python standard library is n
 """
 import argparse, glob, http.server, json, os, platform, shutil, socket, subprocess, sys, tempfile, threading, time, uuid
 
+# The folder of this file, and the root of the project two levels above.
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
+# fixtures.py sits next to this file, which may be run from any folder.
 sys.path.insert(0, HERE)
 import fixtures  # noqa: E402
 
+# The settings of the throwaway profile, written into its user.js: where the data
+# folder is, no first-run windows, no synchronisation, no word-processor plugins,
+# the debugging port open without a prompt, and no way out to the network.
+# %(data)s receives the path of the data folder, as a JSON string.
 PREFS = """
 user_pref("extensions.zotero.dataDir", %(data)s);
 user_pref("extensions.zotero.useDataDir", true);
@@ -33,6 +39,11 @@ user_pref("extensions.zotero.firstRunGuidance", false);
 user_pref("extensions.zotero.httpServer.enabled", false);
 user_pref("extensions.zotero.automaticScraperUpdates", false);
 user_pref("extensions.zotero.sync.autoSync", false);
+user_pref("extensions.zotero.streaming.enabled", false);
+user_pref("extensions.zotero.retractions.enabled", false);
+user_pref("extensions.zotero.showPostUpgradeBanner", false);
+user_pref("extensions.zotero.sync.reminder.setUp.enabled", false);
+user_pref("extensions.zotero.sync.reminder.autoSync.enabled", false);
 user_pref("extensions.zoteroMacWordIntegration.skipInstallation", true);
 user_pref("extensions.zoteroOpenOfficeIntegration.skipInstallation", true);
 user_pref("devtools.debugger.remote-enabled", true);
@@ -60,6 +71,14 @@ user_pref("network.proxy.no_proxies_on", "");
 user_pref("extensions.zotero.showAttachmentPreview", false);
 """
 
+# The JavaScript wrapped around every script sent to Zotero. It hands the script
+# its constants (paths, ports, the identity of the plugin), waits for Zotero and
+# for its main window, refuses to run anywhere but in the test profile, and writes
+# what the script returns, or the error it throws, as JSON into the file named by
+# %(out)s. The result goes through a file because the debugging protocol answers
+# with the promise itself, not with the value it resolves to. The script is pasted
+# at %(body)s, inside an async function: hence its "await" and its "return" at
+# the top level.
 ENVELOPE = """(async () => {
   let payload;
   try {
@@ -88,15 +107,18 @@ ENVELOPE = """(async () => {
 class Debugger:
     """The few messages of Firefox's remote debugging protocol that are needed."""
 
+    # Connect to the port Zotero listens on; the server speaks first.
     def __init__(self, port, timeout):
         self.socket = socket.create_connection(("127.0.0.1", port), timeout=timeout)
         self.buffer = b""
         self.receive()  # greeting
 
+    # A packet is its length in bytes, a colon, then JSON.
     def send(self, packet):
         data = json.dumps(packet).encode()
         self.socket.sendall(str(len(data)).encode() + b":" + data)
 
+    # Read one whole packet, and keep what came after it for the next call.
     def receive(self):
         while b":" not in self.buffer:
             self.buffer += self.read()
@@ -107,12 +129,15 @@ class Debugger:
         self.buffer = rest[size:]
         return json.loads(rest[:size])
 
+    # One piece from the socket; an empty piece means the other end has closed.
     def read(self):
         piece = self.socket.recv(65536)
         if not piece:
             raise EOFError("Zotero closed the connection")
         return piece
 
+    # Send a packet and skip the answers until wanted(answer) is true: the server
+    # also sends events nobody asked for.
     def ask(self, packet, wanted):
         self.send(packet)
         while True:
@@ -120,6 +145,11 @@ class Debugger:
             if wanted(answer):
                 return answer
 
+    # Evaluate code in Zotero's main process, with every privilege: find the
+    # process, then its console, then ask the console to evaluate. The first answer
+    # only carries an ID; the result comes later, as an event bearing the same ID.
+    # The names of these messages are those of Firefox's debugger and may change
+    # with the version of Firefox that Zotero is built on.
     def evaluate(self, code):
         process = self.ask({"to": "root", "type": "getProcess", "id": 0}, lambda r: "processDescriptor" in r or "error" in r)
         target = self.ask({"to": process["processDescriptor"]["actor"], "type": "getTarget"}, lambda r: "process" in r or "error" in r)
@@ -133,6 +163,10 @@ class Debugger:
                 return answer
 
 
+# Run body inside the envelope, in Zotero, and return what it wrote:
+# {"ok": True, "value": …} or {"ok": False, "error": …, "stack": …}. Each script
+# gets a new connection. The result file is looked for every tenth of a second,
+# and read again when it is found half written.
 def evaluate(port, root, constants, body, timeout):
     out = os.path.join(root, "out", "result-%s.json" % uuid.uuid4().hex)
     code = ENVELOPE % dict(constants, body=body, out=json.dumps(out))
@@ -153,6 +187,7 @@ def evaluate(port, root, constants, body, timeout):
     return {"ok": False, "error": "no result after %d s" % timeout}
 
 
+# Where Zotero is usually installed on this system.
 def default_zotero():
     system = platform.system()
     if system == "Darwin":
@@ -162,6 +197,8 @@ def default_zotero():
     return shutil.which("zotero") or "zotero"
 
 
+# Delete the temporary folder, trying again for a few seconds: Zotero may still
+# be closing its files.
 def remove(root):
     # macOS forbids deleting the folders it creates in a home folder (Library, Downloads): lift that first.
     if platform.system() == "Darwin":
@@ -179,9 +216,14 @@ def counting_server(log):
     request it receives. The made-up saved page points at it: a page drawn with the network
     switched off must leave this log empty. A second file, the log's name followed by
     ".detail", says when each connection was opened, what it carried and when it closed."""
+    # One thread serves each connection: the lock keeps their lines whole. numbers
+    # gives each connection, by the address of its client, the number it received
+    # when it was accepted.
     lock = threading.Lock()
     numbers = {}
 
+    # Write line, when there is one, into the log that the checks read, and detail,
+    # with the time in milliseconds, into the second file.
     def note(line, detail):
         with lock:
             if line:
@@ -190,7 +232,9 @@ def counting_server(log):
             with open(log + ".detail", "a", encoding="utf-8") as handle:
                 handle.write("%d %s\n" % (time.time() * 1000, detail))
 
+    # Answers every request with a short text, after writing it down.
     class Handler(http.server.BaseHTTPRequestHandler):
+        # The number of this connection, and how many requests it has carried.
         def setup(self):
             super().setup()
             self.number, self.carried = numbers.pop(self.client_address, 0), 0
@@ -206,15 +250,20 @@ def counting_server(log):
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
+        # Every method is answered alike.
         do_GET = do_HEAD = do_POST = do_OPTIONS = answer
 
+        # Called when the connection closes.
         def finish(self):
             note(None, "connection %d closed, %d request(s) carried" % (self.number, self.carried))
             super().finish()
 
+        # Nothing on the terminal: the two files are enough.
         def log_message(self, *args):
             pass
 
+    # Writes a connection down as soon as it is accepted, even if no request ever
+    # comes on it: this is how a preconnection shows.
     class Server(http.server.ThreadingHTTPServer):
         daemon_threads = True
 
@@ -226,6 +275,8 @@ def counting_server(log):
             note("connection", "connection %d opened" % number)
             return request
 
+    # Both files exist, empty, before the first connection. Port 0 lets the system
+    # choose a free port; the caller reads it from server.server_address.
     open(log, "w").close()
     open(log + ".detail", "w").close()
     server = Server(("127.0.0.1", 0), Handler)
@@ -233,12 +284,16 @@ def counting_server(log):
     return server
 
 
+# A port nobody uses at this moment, for Zotero's debugging server.
 def free_port():
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
 
 
+# Read the options, build the package, make the profile and the files, start
+# Zotero, run the scripts and print their results, then close Zotero and remove
+# everything. Exits with 1 when a check failed or could not run.
 def main():
     parser = argparse.ArgumentParser(description="Run the plugin's checks in a real, windowless Zotero on a throwaway profile.")
     parser.add_argument("only", nargs="*", help="run only the checks whose file name starts with one of these")
@@ -253,6 +308,8 @@ def main():
     parser.add_argument("--xpi", metavar="FILE", help="install this package instead of building the source (to measure an earlier version)")
     options = parser.parse_args()
 
+    # The name, the version and the ID of the plugin come from its manifest. The
+    # package is built from the sources, unless one is given.
     with open(os.path.join(REPO, "manifest.json"), encoding="utf-8") as handle:
         manifest = json.load(handle)
     version, name, identifier = manifest["version"], manifest["name"], manifest["applications"]["zotero"]["id"]
@@ -266,6 +323,9 @@ def main():
 
     # A space and an accent in the path, as real profiles have ("Application Support").
     root = os.path.realpath(tempfile.mkdtemp(prefix="zotgrid check é-"))
+    # profile and data are Zotero's; home stands for the person's home folder, so
+    # that nothing of the real one is read or written; out receives results and
+    # logs; files receives the made-up documents.
     for folder in ("profile", "data", "home", "out", "files"):
         os.makedirs(os.path.join(root, folder))
     with open(os.path.join(root, "profile", "user.js"), "w", encoding="utf-8") as handle:
@@ -279,6 +339,7 @@ def main():
     if options.previous:
         previous = os.path.join(root, "out", "previous.xpi")
         shutil.copy(os.path.abspath(options.previous), previous)
+    # The server that the made-up saved pages point at, and the log of what it receives.
     hits = os.path.join(root, "out", "hits.log")
     server = counting_server(hits)
     # A second server, for the saved pages that only the plugin opens.
@@ -291,6 +352,8 @@ def main():
 
     gallery = fixtures.make_gallery(os.path.join(root, "files", "gallery")) if options.captures else None
 
+    # Zotero starts without a window (MOZ_HEADLESS), its home folder moved into the
+    # temporary folder, and listens for a debugger on the port.
     port = free_port()
     environment = dict(os.environ, HOME=os.path.join(root, "home"), CFFIXED_USER_HOME=os.path.join(root, "home"), MOZ_HEADLESS="1")
     log = open(os.path.join(root, "out", "zotero.log"), "w")
@@ -299,6 +362,7 @@ def main():
     captures = os.path.abspath(options.captures) if options.captures else None
     if captures:
         os.makedirs(captures, exist_ok=True)
+    # What the envelope gives to every script, each value written as JSON.
     constants = {"root": json.dumps(root), "xpi": json.dumps(installed), "version": json.dumps(version), "id": json.dumps(identifier),
                  "name": json.dumps(name), "captures": json.dumps(captures), "files": json.dumps(files), "bench": json.dumps(bench),
                  "repo": json.dumps(REPO), "server": json.dumps(server.server_address[1]), "hits": json.dumps(hits),
@@ -306,6 +370,8 @@ def main():
                  "apart": json.dumps(apart.server_address[1]), "apart_hits": json.dumps(apart_hits)}
     failures = 0
     try:
+        # Wait until the debugging port answers; give up when Zotero has stopped, or
+        # after a minute and a half.
         deadline = time.time() + 90
         while True:
             try:
@@ -317,12 +383,16 @@ def main():
                 if time.time() > deadline:
                     sys.exit("Zotero did not open its debugging port; see %s" % log.name)
                 time.sleep(0.5)
+        # lib.js is pasted before every script: its helpers are common to all.
         with open(os.path.join(HERE, "lib.js"), encoding="utf-8") as handle:
             library = handle.read()
         ready = evaluate(port, root, constants, "await Zotero.uiReadyPromise; return [Zotero.version, Zotero.locale, Services.appinfo.OS];", 120)
         if not ready.get("ok"):
             sys.exit("Zotero could not be driven: %s" % ready.get("error"))
         print("Zotero %s, %s, %s; %s %s" % (*ready["value"], os.path.basename(xpi), "" if options.xpi else version))
+        # Which scripts run: the checks in the order of their names, or the first check
+        # (the install) followed by the script asked for. A check returns a list of
+        # [label, passed, detail]; a "free" script returns any value, printed as it is.
         paths = sorted(glob.glob(os.path.join(HERE, "checks", "*.js")))
         first = [path for path in paths if os.path.basename(path).startswith("01")]
         free = [os.path.abspath(path) for path in options.script]
@@ -344,6 +414,8 @@ def main():
             # The first check installs the plugin: it always runs.
             if options.only and not captures and not is_free and not file_name.startswith("01") and not any(file_name.startswith(prefix) for prefix in options.only):
                 continue
+            # A mark in the detailed logs of both servers: it tells which script a
+            # connection belongs to.
             for detail in (hits, apart_hits):
                 with open(detail + ".detail", "a", encoding="utf-8") as handle:
                     handle.write("%d ---- %s starts\n" % (time.time() * 1000, file_name))
@@ -360,6 +432,7 @@ def main():
             for label, passed, detail in result["value"]:
                 failures += not passed
                 print("  %s  %s%s" % ("ok  " if passed else "FAIL", label, "" if passed else "\n        " + detail))
+        # After a failure, everything the two servers received is shown.
         if failures:
             for title, detail in (("the counting server", hits), ("the second server", apart_hits)):
                 with open(detail + ".detail", encoding="utf-8") as handle:
@@ -369,6 +442,8 @@ def main():
         print("\n%s" % ("Every check passes." if not failures else "%d check(s) failed." % failures))
     finally:
         try:
+            # Zotero is asked to quit by itself, a moment after its answer is written, and
+            # is stopped by force when it does not.
             evaluate(port, root, constants, "setTimeout(() => Services.startup.quit(Services.startup.eForceQuit), 200); return true;", 10)
             zotero.wait(timeout=30)
         except Exception:

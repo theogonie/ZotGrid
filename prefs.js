@@ -1,5 +1,14 @@
+// Default values of the plugin's preferences, which Zotero reads from this file
+// when the plugin starts. The names keep the "libraryIconView" of the original
+// plugin, so that settings survive the change of name. The code names them
+// without "extensions.zotero.", which Zotero.Prefs adds.
+
+// The grid is shown (true) or Zotero's list (false): the last choice made with
+// the button or the shortcut.
 pref("extensions.zotero.libraryIconView.enabled", true);
+// Width of a cell in pixels, from 80 to 400.
 pref("extensions.zotero.libraryIconView.size", 172);
+// Titles and captions under the cards.
 pref("extensions.zotero.libraryIconView.showTitles", true);
 // Previews kept on disk, from 100 to 20000.
 pref("extensions.zotero.libraryIconView.cacheLimit", 2000);
@@ -9,6 +18,7 @@ pref("extensions.zotero.libraryIconView.previewPages", "{}");
 pref("extensions.zotero.libraryIconView.captionFields", "creator,year");
 // Without titles, previews fill each row from edge to edge.
 pref("extensions.zotero.libraryIconView.wall", false);
+// Items without a preview are left out of the grid.
 pref("extensions.zotero.libraryIconView.hideNoPreview", false);
 // List or grid, remembered for each collection: {"C12": true}.
 pref("extensions.zotero.libraryIconView.perCollection", true);

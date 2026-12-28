@@ -1,13 +1,16 @@
 // The pictures of the README, from made-up items only. Run with:
 //   python3 tests/runtime/run.py --locale en-US --captures docs/images
+// Forget what was logged before; errors() at the end then returns what this script caused.
 errors();
 win.resizeTo(1500, 1040);
 await sleep(400);
 const out = {};
+// Write a picture of an element into the folder asked for, and note its name in the result.
 const shot = async (name, element) => { out[name] = PathUtils.filename(await snapshot(PathUtils.join(CAPTURES, name), element)); };
 
 // ---- A made-up reading room ----
 let room = await newCollection("Reading room");
+// A new item in the made-up collection, with one of the gallery's files when a name is given.
 let add = async (type, title, file, options = {}) => {
   let item = await newItem(type, title, { ...options, collections: [room.id] });
   if (file) await attach(GALLERY[file], item);

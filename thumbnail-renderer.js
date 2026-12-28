@@ -1,7 +1,14 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Runs in a dedicated document: PDF.js needs a DOM, canvas, and font loader. */
+/* Runs in a dedicated document: PDF.js needs a DOM, canvas, and font loader.
+   thumbnails.js opens that document (thumbnail-renderer.html) in a hidden
+   browser, one for each of its render lanes, and calls
+   window.LibraryThumbnailRenderer.render() there for a page of a PDF or for
+   an image. PDF.js is Zotero's own copy, the one its reader uses: the
+   addresses below belong to Zotero, not to this plugin, and may move. */
 import * as pdfjsLib from "resource://zotero/reader/pdf/build/pdf.mjs";
 
+// Where Zotero keeps PDF.js and what it needs: character maps, standard fonts,
+// image decoders, colour profiles.
 const PDF_ROOT = "resource://zotero/reader/pdf/";
 pdfjsLib.GlobalWorkerOptions.workerSrc = PDF_ROOT + "build/pdf.worker.mjs";
 
@@ -11,6 +18,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = PDF_ROOT + "build/pdf.worker.mjs";
 // so drawing still yields between chunks without waiting for a hidden repaint.
 // Keep display intent (including optional-content layers) and leave every actual
 // Zotero window's animation scheduler unchanged.
+// The replacement is undone when the document unloads.
 function installBackgroundFrameScheduler(targetWindow) {
   const channel = new targetWindow.MessageChannel();
   const callbacks = new Map();
@@ -50,12 +58,17 @@ function installBackgroundFrameScheduler(targetWindow) {
 }
 installBackgroundFrameScheduler(window);
 
+// One render at a time in this document. What is in progress is kept here so
+// that cancelRendering() can stop it; renderGeneration counts the
+// cancellations, so that a render knows it was cancelled while it waited.
 let activeLoadingTask = null;
 let activeRenderTask = null;
 let activeRangeTransport = null;
 let renderGeneration = 0;
 let pdfWorker = null;
 
+// The PDF.js worker of this document, started for the first PDF and again
+// after one was destroyed.
 function getPDFWorker() {
   if (!pdfWorker || pdfWorker.destroyed) {
     pdfWorker = new pdfjsLib.PDFWorker({ verbosity: 0 });
@@ -63,11 +76,15 @@ function getPDFWorker() {
   return pdfWorker;
 }
 
+// Stop a worker (the current one by default); the next PDF starts another.
 function destroyPDFWorker(worker = pdfWorker) {
   if (pdfWorker === worker) pdfWorker = null;
   try { worker?.destroy(); } catch (_) {}
 }
 
+// Stop whatever is in progress. thumbnails.js calls it, as cancel(), when it
+// gives up on a render or on this document; it also runs when the document
+// unloads.
 function cancelRendering() {
   renderGeneration++;
   activeRangeTransport?.abort();
@@ -77,6 +94,7 @@ function cancelRendering() {
 }
 window.addEventListener("unload", cancelRendering, { once: true });
 
+// A canvas of whole pixels, at least one each way.
 function canvasFor(width, height) {
   const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.ceil(width));
@@ -142,11 +160,18 @@ async function encoded(canvas, { type = "image/png", quality, smallSize = 0 } = 
   finally { for (const each of made) each.width = each.height = 0; }
 }
 
+// A PDF over 512 KiB is read in pieces of 64 KiB, as PDF.js asks for them; a
+// smaller one is read whole. Reading by pieces takes IOUtils, which only a
+// privileged document has, and the range transport of PDF.js.
 const PDF_RANGE_CHUNK_SIZE = 64 * 1024;
 const PDF_SMALL_FILE_LIMIT = 512 * 1024;
 const supportsLocalPDFRange = typeof IOUtils !== "undefined"
   && typeof IOUtils.read === "function" && typeof pdfjsLib.PDFDataRangeTransport === "function";
 
+// What PDF.js is given to read a local file: {data} for a small one, or a
+// transport that reads the pieces it asks for. path and size are those
+// thumbnails.js found; onError is called when a piece cannot be read. A read
+// shorter than expected means that the file changed meanwhile.
 async function localPDFSource(path, size, onError) {
   if (typeof path !== "string" || !Number.isSafeInteger(size) || size <= 0 || size > 256 * 1024 * 1024) {
     throw new Error("Invalid local PDF source");
@@ -178,11 +203,16 @@ async function localPDFSource(path, size, onError) {
   return { range, rangeChunkSize: PDF_RANGE_CHUNK_SIZE, disableStream: true, disableAutoFetch: true };
 }
 
+// One page of a PDF as an image. Resolves to what encoded() returns, with page
+// (the page drawn) and pages (how many the document has), or to
+// {failure: "encrypted" | "damaged"}. Rejects for any other error, and when
+// the render is cancelled.
 async function renderPDF({ bytes, path, size, page }, maxWidth, maxHeight, output) {
   let canvas;
   let task;
   let rejectRead;
   const generation = renderGeneration;
+  // Rejects when a piece of the file cannot be read: PDF.js would wait for it.
   const readFailure = new Promise((_, reject) => { rejectRead = reject; });
   const source = supportsLocalPDFRange && path ? await localPDFSource(path, size, rejectRead) : { data: bytes };
   if (generation !== renderGeneration) {
@@ -256,6 +286,9 @@ async function renderPDF({ bytes, path, size, page }, maxWidth, maxHeight, outpu
   }
 }
 
+// An image scaled down to fit, never enlarged, on white. Resolves to what
+// encoded() returns, to {failure: "damaged"} for an image that cannot be
+// decoded, or to null for one without dimensions or over 32 megapixels.
 async function renderImage(bytes, mime, maxWidth, maxHeight, output) {
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
   let canvas;
@@ -280,6 +313,7 @@ async function renderImage(bytes, mime, maxWidth, maxHeight, output) {
   }
 }
 
+// What thumbnails.js calls, through the window of this document.
 window.LibraryThumbnailRenderer = {
   supportsLocalPDFRange,
   // Resolves to {src, width, height} (plus page and pages for a PDF, and small:
@@ -294,4 +328,6 @@ window.LibraryThumbnailRenderer = {
   },
   cancel: cancelRendering
 };
+// Says that the object above exists, for whoever listens. thumbnails.js itself
+// waits for the document to load, then looks for the object.
 window.dispatchEvent(new Event("library-thumbnail-renderer-ready"));

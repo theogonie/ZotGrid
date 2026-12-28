@@ -1,3 +1,8 @@
+// The preview engine (thumbnails.js): its render lanes and queues, the memory and disk
+// caches and their limits, the two sizes of a preview, the file and the page an item
+// previews, covers, saved pages, the closer look, and previews made ahead. At the end,
+// the renderer of saved pages itself (snapshot.js): what it switches off before it opens
+// a page, and what it leaves behind.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
@@ -359,7 +364,8 @@ test("evicts least recently used previews and supports attachment invalidation",
 test("returns placeholders for unsupported, missing, oversized, or destroyed requests", async t => {
   const { engine, state, attachment } = fixture(t);
   assert.equal(await engine.get({ isAttachment: () => false, isRegularItem: () => false }), null);
-  assert.equal(await engine.get({ ...attachment(), attachmentContentType: "application/epub+zip" }), null);
+  // Another file than the PDF below: that an EPUB has no cover is remembered for its file.
+  assert.equal(await engine.get({ ...attachment(2), attachmentContentType: "application/epub+zip" }), null);
   assert.equal(await engine.get({ ...attachment(), getFilePathAsync: async () => false }), null);
   state.size = 256 * 1024 * 1024 + 1;
   assert.equal(await engine.get(attachment()), null);
@@ -456,26 +462,36 @@ function diskFixture(t, options = {}) {
     holdWrites: false, pendingWrites: [], writeOptions: [] };
   const png = testPNG();
   const missing = () => Object.assign(new Error('missing'), { name: 'NotFoundError' });
-  const context = { Components: { utils: { cloneInto: value => value } }, IOUtils: {
-    async makeDirectory() { if (state.failDisk) throw new Error('disk unavailable'); },
+  // With `windows`, paths are as on Windows: their parts are joined by a backslash, and
+  // the file system refuses a path of the cache that holds a slash, as Gecko does there.
+  const windows = options.windows === true;
+  const legal = path => {
+    if (windows && path.includes('/') && !path.startsWith('/source/')) throw new Error('unrecognized path ' + path);
+    return path;
+  };
+  const context = { Components: { utils: { cloneInto: value => value } },
+    PathUtils: { join: (...parts) => parts.join(windows ? '\\' : '/') },
+    IOUtils: {
+    async makeDirectory(path) { legal(path); if (state.failDisk) throw new Error('disk unavailable'); },
     async stat(path) {
       if (path.startsWith('/source/')) return { size: 200, lastModified: state.modified };
-      const file = state.files.get(path); if (!file) throw missing();
+      const file = state.files.get(legal(path)); if (!file) throw missing();
       return { size: file.bytes.length, lastModified: file.modified };
     },
-    async read(path) { const file=state.files.get(path);if(!file)throw missing();state.diskReads++;return new Uint8Array(file.bytes); },
+    async read(path) { const file=state.files.get(legal(path));if(!file)throw missing();state.diskReads++;return new Uint8Array(file.bytes); },
     async write(path,bytes,settings) {
+      legal(path);
       if(state.failDisk)throw new Error('disk unavailable');
       state.writes++;state.writeOptions.push(settings);
       if(state.holdWrites)await new Promise(resolve=>state.pendingWrites.push(resolve));
       state.files.set(path,{bytes:new Uint8Array(bytes),modified:Date.now()});
     },
-    async remove(path, options) { if (options?.recursive) (state.removedFolders ||= []).push(path); else state.files.delete(path); },
-    async getChildren() { return [...state.files.keys()]; },
-    async setModificationTime(path) { const f=state.files.get(path);if(f)f.modified=Date.now(); }
+    async remove(path, options) { legal(path); if (options?.recursive) (state.removedFolders ||= []).push(path); else state.files.delete(path); },
+    async getChildren(path) { legal(path); return [...state.files.keys()]; },
+    async setModificationTime(path) { const f=state.files.get(legal(path));if(f)f.modified=Date.now(); }
   } };
   vm.createContext(context);vm.runInContext(source,context);
-  const Zotero={ debug() {}, File: {pathToFileURI: path => 'file://' + path}, Profile:{dir:'/profile'}, Utilities:{Internal:{md5:value=>require('node:crypto').createHash('md5').update(value).digest('hex')}} };
+  const Zotero={ debug() {}, File: {pathToFileURI: path => 'file://' + path}, Profile:{dir: windows ? 'C:\\profile' : '/profile'}, Utilities:{Internal:{md5:value=>require('node:crypto').createHash('md5').update(value).digest('hex')}} };
   const window={setTimeout,clearTimeout,atob:value=>Buffer.from(value,'base64').toString('binary'),btoa:value=>Buffer.from(value,'binary').toString('base64')};
   const create=()=>{
     const engine=new context.LibraryThumbnails({Zotero,window,...options});
@@ -1210,4 +1226,312 @@ test("while Zotero reads the files of an item again, the save in progress is wai
   const double = { id: 903, isAttachment: () => false, isRegularItem: () => true, getBestAttachment: async () => { asked++; return attachment(6); } };
   assert.equal((await engine.get(double)).attachmentID, 6);
   assert.equal(asked, 1);
+});
+
+test("previews made ahead go on when the list is handed again while one of them is being drawn", async t => {
+  const { state, create, attachment } = diskFixture(t, { idleTime: () => 5000, prepareIdle: 2000 });
+  const engine = create();
+  const items = [1, 2, 3].map(attachment);
+  // The first preview takes its time: longer than the half second after which a new list starts.
+  const draw = engine._render;
+  let release;
+  engine._render = async job => {
+    if (job.attachmentID === 1) await new Promise(resolve => { release = resolve; });
+    return draw(job);
+  };
+  const timers = [];
+  engine.window = { ...engine.window, setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; }, clearTimeout() {} };
+  // Run the first timer set for this delay; the cache's own housekeeping runs after a second.
+  const fire = async delay => {
+    const index = timers.findIndex(timer => timer.delay === delay);
+    const [timer] = index < 0 ? [] : timers.splice(index, 1);
+    await timer?.callback();
+    await settle();
+    return !!timer;
+  };
+  engine.prepare(items);
+  fire(500);
+  await settle();
+  assert.equal(typeof release, "function", "the first preview is being drawn");
+  // Any change Zotero announces makes the grid hand the same list again.
+  engine.prepare(items);
+  assert.equal(await fire(500), true, "the new list starts while the preview is still being drawn");
+  assert.equal(engine._preparing, true);
+  release();
+  await settle();
+  // From here on every step follows the one before without waiting, or after 40 ms.
+  for (let step = 0; step < 12 && engine._prepare; step++) await fire(0) || await fire(40);
+  assert.equal(state.renders, 3, "every preview of the list is made");
+  assert.equal(engine._prepare, null, "the list is finished");
+});
+
+test("a saved page that fails, an EPUB without a cover and an image the renderer gives up on are not drawn again", async t => {
+  let pages = 0;
+  const snapshots = { async render() { pages++; return { failure: "failed" }; } };
+  const page = { id: 1, attachmentContentType: "text/html", isAttachment: () => true, isSnapshotAttachment: () => true,
+    getFilePathAsync: async () => "/storage/page.html" };
+  const saved = fixture(t, { snapshots });
+  assert.equal(await saved.engine.get(page), null);
+  assert.equal(await saved.engine.get(page), null);
+  assert.deepEqual([pages, saved.engine.status(1).reason], [1, "failed"]);
+  let looked = 0;
+  const epub = fixture(t, { epubExtract: async () => { looked++; return null; } });
+  const book = { ...epub.attachment(2), attachmentContentType: "application/epub+zip" };
+  assert.equal(await epub.engine.get(book), null);
+  assert.equal(await epub.engine.get(book), null);
+  assert.deepEqual([looked, epub.engine.status(2).reason], [1, "noCover"]);
+  // An image of more than 32 megapixels: the renderer reads it, and answers with nothing.
+  let read = 0;
+  const huge = fixture(t);
+  rendererAnswers(huge.engine, () => { read++; return null; });
+  const image = { ...huge.attachment(3), attachmentContentType: "image/png" };
+  assert.equal(await huge.engine.get(image), null);
+  assert.equal(await huge.engine.get(image), null);
+  assert.deepEqual([read, huge.engine.status(3).reason], [1, "failed"]);
+  // The file changes: it is looked at again.
+  huge.state.modified = 2;
+  assert.equal(await huge.engine.get(image), null);
+  assert.equal(read, 2);
+});
+
+test("the cache on disk is tried again a minute after it failed, and its folder is made again", async t => {
+  const { state, create, attachment } = diskFixture(t);
+  const engine = create();
+  // The disk is full, or the folder was removed while Zotero runs.
+  state.failDisk = true;
+  assert.ok((await engine.get(attachment(1)))?.src.startsWith("data:"), "the preview is served from memory");
+  state.failDisk = false;
+  assert.ok((await engine.get(attachment(2)))?.src.startsWith("data:"), "the disk is left alone for a while");
+  assert.equal(state.files.size, 0);
+  assert.deepEqual({ ...(await engine.diskUsage()) }, { previews: 0, bytes: 0 });
+  // A minute has passed.
+  engine._diskPausedUntil = 0;
+  assert.ok((await engine.get(attachment(3)))?.src.startsWith("file:"), "previews are kept on disk again");
+  assert.equal(state.files.size, 1);
+  // A write that fails later pauses the cache in the same way.
+  state.failDisk = true;
+  assert.ok((await engine.get(attachment(4)))?.src.startsWith("data:"));
+  state.failDisk = false;
+  assert.ok((await engine.get(attachment(5)))?.src.startsWith("data:"));
+  engine._diskPausedUntil = 0;
+  assert.ok((await engine.get(attachment(6)))?.src.startsWith("file:"));
+  assert.equal(state.renders, 6);
+});
+
+test("on Windows the cache is written, counted, pruned and emptied: paths joined by PathUtils, names matched after either separator", async t => {
+  const { state, create, attachment } = diskFixture(t, { windows: true, maxDiskEntries: 2, smallSize: 8 });
+  const engine = create();
+  for (const id of [1, 2, 3]) assert.ok((await engine.get(attachment(id)))?.src.startsWith("file:"), "kept on disk");
+  const names = [...state.files.keys()];
+  assert.equal(names.length, 6, "three previews, each in two sizes");
+  assert.ok(names.every(name => /^C:\\profile\\cache\\zoteroThumbLibrary\\v2\\[0-9a-f]{32}(\.s)?\.png$/.test(name)), names[0]);
+  assert.deepEqual(state.removedFolders, ["C:\\profile\\cache\\zoteroThumbLibrary\\v1"]);
+  assert.equal((await engine.diskUsage()).previews, 3);
+  // A temporary file abandoned two days ago by a Zotero that crashed.
+  const stale = names[0] + ".abc123.tmp";
+  state.files.set(stale, { bytes: new Uint8Array(4), modified: Date.now() - 2 * 24 * 3600000 });
+  await engine._pruneDisk();
+  assert.equal(state.files.size, 4, "the limit of two previews is applied, and the abandoned file is gone");
+  assert.ok(!state.files.has(stale));
+  await engine.emptyDisk();
+  assert.equal(state.files.size, 0);
+});
+
+// ---- Saved pages: the renderer itself (snapshot.js) ----
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const pageSource = fs.readFileSync(path.join(__dirname, "../snapshot.js"), "utf8");
+const ABORTED = 0x804b0002;
+
+// Stand-ins for what snapshot.js uses of Gecko: a remote browser, its browsing context,
+// the observers of HTTP requests, and a window whose timers are run by hand (advance).
+// missing: a switch of the browsing context that Gecko does not have (any more).
+// stuck: a switch that keeps its value whatever is written to it.
+// hang: the page never finishes loading.
+function pages(options = {}) {
+  const state = { observers: [], loads: [], browsers: [], timers: [], now: 0 };
+  const makeContext = () => {
+    // What Gecko really holds, whatever a plain property of the object says.
+    const switches = { sandboxFlags: 0, allowJavascript: true, forceOffline: false };
+    const context = { switches, currentWindowGlobal: { drawSnapshot: async () => ({ width: 800, height: 1000, close() {} }) } };
+    for (const name of Object.keys(switches)) {
+      if (name === options.missing) continue;
+      Object.defineProperty(context, name, { configurable: true, get: () => switches[name],
+        set: value => { if (name !== options.stuck) switches[name] = value; } });
+    }
+    return context;
+  };
+  const window = {
+    DOMRect: class {},
+    setTimeout(callback, delay) { state.timers.push({ callback, at: state.now + delay }); return state.timers.length; },
+    document: {
+      createXULElement() {
+        const browser = { attributes: {}, style: {}, removed: false, browsingContext: null, listener: null,
+          browserId: "browserId" in options ? options.browserId : 7,
+          setAttribute(name, value) { this.attributes[name] = value; },
+          remove() { this.removed = true; },
+          webProgress: { addProgressListener(listener) { browser.listener = listener; },
+            removeProgressListener() { browser.listener = null; } },
+          loadURI(uri) {
+            state.loads.push({ spec: uri.spec, switches: { ...browser.browsingContext.switches }, observers: state.observers.length });
+            browser.currentURI = uri;
+            if (!options.hang) queueMicrotask(() => browser.listener?.onStateChange({ isTopLevel: true }, null, 0x10 | 0x80000));
+          } };
+        state.browsers.push(browser);
+        return browser;
+      },
+      documentElement: { appendChild(browser) { browser.browsingContext = makeContext(); } },
+      createElementNS: () => ({ getContext: () => ({ drawImage() {} }), toDataURL: type => `data:${type};base64,AAAA` })
+    }
+  };
+  const context = vm.createContext({
+    Components: { interfaces: { nsIHttpChannel: "nsIHttpChannel", nsIWebProgress: { NOTIFY_STATE_WINDOW: 8 },
+      nsIWebProgressListener: { STATE_STOP: 0x10, STATE_IS_WINDOW: 0x80000 } }, results: { NS_BINDING_ABORTED: ABORTED } },
+    ChromeUtils: { generateQI: () => () => {},
+      importESModule: () => ({ E10SUtils: { DEFAULT_REMOTE_TYPE: "web", getRemoteTypeForURI: () => "file" } }) },
+    Services: {
+      obs: {
+        addObserver(observer, topic) { state.observers.push({ observer, topic }); },
+        // As Gecko does, this refuses to remove what is not there.
+        removeObserver(observer, topic) {
+          const index = state.observers.findIndex(entry => entry.observer === observer && entry.topic === topic);
+          if (index < 0) throw new Error("not registered");
+          state.observers.splice(index, 1);
+        }
+      },
+      io: { newURI: spec => ({ spec }) }, scriptSecurityManager: { getSystemPrincipal: () => "system" }
+    }
+  });
+  vm.runInContext(pageSource, context);
+  const snapshots = new context.LibrarySnapshots({ window,
+    Zotero: { File: { pathToFileURI: file => "file://" + file }, debug() {} } });
+  // Run the timers due within the next `time` milliseconds, in order.
+  const advance = async time => {
+    const end = state.now + time;
+    for (;;) {
+      await settle();
+      const due = state.timers.filter(timer => timer.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      state.timers.splice(state.timers.indexOf(due), 1);
+      state.now = due.at;
+      due.callback();
+    }
+    state.now = end;
+    await settle();
+  };
+  // Gecko announces an HTTP request of the browser with this id; without an id, a request
+  // whose browser cannot be told.
+  const request = id => {
+    const channel = { cancelled: null, QueryInterface() { return this; }, cancel(code) { this.cancelled = code; } };
+    if (id !== undefined) channel.browserId = id;
+    for (const { observer, topic } of [...state.observers]) {
+      if (topic === "http-on-opening-request") observer.observe(channel, topic);
+    }
+    return channel;
+  };
+  return { snapshots, state, advance, request };
+}
+
+test("a saved page is opened with its scripts and the network off, and only its own requests are refused", async () => {
+  const { snapshots, state, advance, request } = pages();
+  const run = snapshots.render({ path: "/storage/page.html" });
+  await settle();
+  assert.deepEqual(state.loads, [{ spec: "file:///storage/page.html",
+    switches: { sandboxFlags: 0x90, allowJavascript: false, forceOffline: true }, observers: 2 }],
+    "every switch is off and the requests are watched before the page is opened");
+  assert.deepEqual([request(7).cancelled, request(99).cancelled], [ABORTED, null],
+    "the page's own request is cancelled, one of another part of Zotero is left alone");
+  await advance(300);
+  const drawn = await run;
+  assert.deepEqual([drawn.src, drawn.width, drawn.height], ["data:image/png;base64,AAAA", 800, 1000]);
+  assert.deepEqual([state.observers.length, state.browsers[0].removed, snapshots.blocked], [0, true, 1]);
+});
+
+test("a saved page is not opened at all when one of its switches is missing, does not hold, or its browser has no number", async () => {
+  const cases = [
+    ...["sandboxFlags", "allowJavascript", "forceOffline"].flatMap(name => [{ missing: name }, { stuck: name }]),
+    ...[undefined, null, 0, -3, NaN, "7"].map(browserId => ({ browserId }))
+  ];
+  for (const options of cases) {
+    const label = JSON.stringify(options) + String(options.browserId);
+    const { snapshots, state, advance } = pages(options);
+    const run = snapshots.render({ path: "/storage/page.html" });
+    await advance(400);
+    assert.deepEqual({ ...(await run) }, { failure: "failed" }, label);
+    assert.equal(state.loads.length, 0, label + ": nothing is opened");
+    assert.deepEqual([state.observers.length, state.browsers[0].removed], [0, true], label);
+  }
+});
+
+test("a request whose browser cannot be told is left alone, and the page is then not drawn", async () => {
+  const { snapshots, state, advance, request } = pages();
+  const run = snapshots.render({ path: "/storage/page.html" });
+  await settle();
+  assert.equal(request(undefined).cancelled, null, "it may be Zotero's own: it is not cancelled");
+  await advance(300);
+  assert.deepEqual({ ...(await run) }, { failure: "failed" }, "the watch on the page's requests could not be kept");
+  assert.deepEqual([state.observers.length, state.browsers[0].removed, snapshots.blocked], [0, true, 0]);
+});
+
+test("closing the window or stopping the plugin while a page is drawn leaves no observer and no page behind", async () => {
+  // The window closes: its timers never fire again, so the render never reaches its end.
+  const closing = pages({ hang: true });
+  closing.snapshots.render({ path: "/storage/page.html" });
+  await settle();
+  assert.equal(closing.state.observers.length, 2);
+  closing.snapshots.destroy();
+  assert.deepEqual([closing.state.observers.length, closing.state.browsers[0].removed], [0, true]);
+  // The plugin stops and the window lives on: the render ends at its next step, quietly.
+  const stopping = pages();
+  const run = stopping.snapshots.render({ path: "/storage/page.html" });
+  await settle();
+  stopping.snapshots.destroy();
+  assert.deepEqual([stopping.state.observers.length, stopping.state.browsers[0].removed], [0, true]);
+  await stopping.advance(300);
+  assert.equal(await run, null);
+  assert.equal(await stopping.snapshots.render({ path: "/storage/other.html" }), null);
+  assert.equal(stopping.state.browsers.length, 1, "nothing is opened after the stop");
+});
+
+test("saved pages are drawn one at a time, and each is told when its turn comes", async () => {
+  // None of these pages ever finishes loading: each gives up after its twelve seconds.
+  const { snapshots, state, advance } = pages({ hang: true });
+  const turns = [];
+  const runs = [1, 2, 3].map(id => snapshots.render({ path: `/storage/${id}.html`, onStart: () => turns.push([id, state.now]) }));
+  await settle();
+  assert.deepEqual(turns, [[1, 0]]);
+  await advance(12000);
+  assert.deepEqual({ ...(await runs[0]) }, { failure: "failed" });
+  assert.deepEqual(turns, [[1, 0], [2, 12000]]);
+  await advance(12000);
+  assert.deepEqual(turns, [[1, 0], [2, 12000], [3, 24000]]);
+  await advance(12000);
+  assert.deepEqual((await Promise.all(runs)).map(result => result.failure), ["failed", "failed", "failed"]);
+  assert.equal(state.observers.length, 0);
+});
+
+test("the thirty seconds of a saved page start when its turn comes, not while it waits behind another", async t => {
+  const calls = [];
+  const snapshots = { render: options => new Promise(resolve => calls.push({ options, resolve })) };
+  const page = id => ({ id, attachmentContentType: "text/html", isAttachment: () => true, isSnapshotAttachment: () => true,
+    getFilePathAsync: async () => `/storage/page-${id}.html` });
+  const { engine, state } = fixture(t, { snapshots });
+  const requests = [1, 2, 3].map(id => engine.get(page(id)));
+  await settle();
+  assert.equal(calls.length, 3, "each lane hands its page to the page renderer, which draws one at a time");
+  assert.equal(state.watchdogs.length, 0, "no page is timed while it waits");
+  calls[0].options.onStart();
+  calls[0].options.onStart();
+  assert.equal(state.watchdogs.length, 1, "the first page is timed from its turn, once");
+  calls[0].resolve({ src: "data:image/png;base64,abc", width: 600, height: 800 });
+  assert.ok((await requests[0])?.src);
+  // The second page then takes more than its thirty seconds; the third was not timed meanwhile.
+  calls[1].options.onStart();
+  assert.equal(state.watchdogs.length, 2);
+  state.watchdogs[1].callback();
+  assert.equal(await requests[1], null);
+  assert.equal(engine.status(2).reason, "failed");
+  calls[2].options.onStart();
+  calls[2].resolve({ src: "data:image/png;base64,abc", width: 600, height: 800 });
+  assert.ok((await requests[2])?.src, "the page that waited behind the slow one is drawn");
 });

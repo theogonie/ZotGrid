@@ -1,3 +1,5 @@
+// Closing and reopening Zotero's main window (grid.js): a new window whose item view is
+// not ready yet must not break the grid.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

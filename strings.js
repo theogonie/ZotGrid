@@ -1,13 +1,19 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Interface text in English and French, shared with the dependency-free tests.
-   Loaded into the bootstrap scope before grid.js. */
+   Loaded into the bootstrap scope before grid.js, and into the settings page.
+   Every key has a text in both tables (a test checks that they match). {0} and
+   {1} stand for the values given with the key; an entry with `one` and `other`
+   is a plural, chosen from its first value. In zoomTitle and help, {0} is the
+   key held to zoom and to select several: ⌘ on a Mac, Ctrl elsewhere. The texts are read through
+   for(locale), by grid.js, viewer.js and prefs-pane.js. */
 var LibraryIconStrings = {
+  // English, also the text of a key that the French table would lack.
   en: {
     rootLabel: "ZotGrid, the library as a grid",
     itemsLabel: "Library items",
-    zoomTitle: "Thumbnail size · pinch or ⌘-scroll over the grid to zoom",
+    zoomTitle: "Thumbnail size · pinch or {0}-scroll over the grid to zoom",
     sizeLabel: "Thumbnail size",
-    help: "Double-click to open · Space for a closer look · ⌘-click or drag to select several · Type a title to go to it · Pinch or ⌘-scroll to zoom",
+    help: "Double-click to open · Space for a closer look · {0}-click or drag to select several · Type a title to go to it · Pinch or {0}-scroll to zoom",
     hideTitles: "Hide titles",
     showTitles: "Show titles",
     listView: "Switch to list view",
@@ -90,12 +96,13 @@ var LibraryIconStrings = {
     prefShortcut: "Letter for list or grid, with {0}:",
     megabytes: "{0} MB"
   },
+  // French.
   fr: {
     rootLabel: "ZotGrid, la bibliothèque en grille",
     itemsLabel: "Documents de la bibliothèque",
-    zoomTitle: "Taille des vignettes · pincez ou défilez avec ⌘ sur la grille pour zoomer",
+    zoomTitle: "Taille des vignettes · pincez ou défilez avec {0} sur la grille pour zoomer",
     sizeLabel: "Taille des vignettes",
-    help: "Double-clic pour ouvrir · Espace pour agrandir · ⌘-clic ou glisser pour en sélectionner plusieurs · Tapez un titre pour y aller · Pincez ou défilez avec ⌘ pour zoomer",
+    help: "Double-clic pour ouvrir · Espace pour agrandir · {0}-clic ou glisser pour en sélectionner plusieurs · Tapez un titre pour y aller · Pincez ou défilez avec {0} pour zoomer",
     hideTitles: "Masquer les titres",
     showTitles: "Afficher les titres",
     listView: "Passer à la vue en liste",
@@ -184,6 +191,7 @@ var LibraryIconStrings = {
   },
   // Returns t(key, ...values). A plural entry takes its count as the first value:
   // English is singular for exactly one, French for zero and one.
+  // A key found in neither table comes back as it is, and shows in the interface.
   for(locale) {
     let language = this.language(locale);
     let table = this[language], fallback = this.en;
@@ -198,4 +206,5 @@ var LibraryIconStrings = {
     };
   }
 };
+// For the tests, which load this file in Node.
 if (typeof module !== "undefined") module.exports = LibraryIconStrings;

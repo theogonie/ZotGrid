@@ -1,3 +1,7 @@
+// The options of the grid (grid.js): placeholders and their reasons, note cards, the cache
+// limit, the page of a PDF used as its preview, and the sort control. Then whole grids,
+// built by init() on a stand-in of Zotero: several grids following the choices one of
+// them stores, what destroy() leaves behind, the item menu, and the settings page.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -17,6 +21,8 @@ function node(tag) {
     removeEventListener(type) { listeners.delete(type); },
     fire(type, event) { return listeners.get(type)?.(event); }, has(type) { return listeners.has(type); },
     remove() { this.removed = true; }, openPopup(...args) { this.opened = args; },
+    removeAttribute(name) { attrs.delete(name); },
+    insertBefore(child) { this.append(child); }, focus() {},
     getClientRects() { return [{}]; }, querySelector() { return null; }, contains() { return false; } };
 }
 
@@ -48,6 +54,63 @@ function fixture({ locale, prefs = {}, items = {} } = {}) {
   controller.enabled = true;
   controller.root = node("section");
   return { controller, Zotero, prefs, engineOptions, limits, observers, itemMenu, popupset, doc, scope };
+}
+
+// Grids started for real, with init(), around one stand-in for Zotero: as two library tabs
+// or two windows are. They share the preferences, whose observers are told of every change
+// unless `deaf` is set; `open(place)` starts a grid on a collection, each in a window of its own.
+function live({ prefs = {}, items = {}, deaf = false, locale, isMac = true,
+  parts = ["zotero-items-pane", "zotero-items-tree", "zotero-items-toolbar"] } = {}) {
+  prefs = new Map(Object.entries(prefs));
+  const observers = new Map(), notifier = new Map(), errors = [], grids = [];
+  let serial = 0;
+  const Zotero = { locale, isMac,
+    Prefs: { get: name => prefs.get(name),
+      set(name, value) {
+        prefs.set(name, value);
+        if (!deaf) for (const entry of [...observers.values()]) if (entry.name === name) entry.handler(value);
+      },
+      registerObserver(name, handler) { observers.set(++serial, { name, handler }); return serial; },
+      unregisterObserver(id) { observers.delete(id); } },
+    Notifier: { registerObserver(observer) { notifier.set(++serial, observer); return serial; },
+      unregisterObserver(id) { notifier.delete(id); } },
+    Items: { get: id => items[id],
+      getByLibraryAndKey: (libraryID, key) => Object.values(items).find(item => item.libraryID === libraryID && item.key === key) || false },
+    debug() {}, logError(error) { errors.push(error); } };
+  const scope = vm.createContext({ Zotero, Services: { prompt: {} },
+    LibraryThumbnails: class {
+      status() {} peek() {} destroy() {} setVisibleItems() {} clearQueue() {} invalidate() {}
+    },
+    // The renderer of saved pages: all a grid does with it here is stop it.
+    LibrarySnapshots: class { destroy() { this.stopped = true; } } });
+  for (const file of ["model.js", "strings.js", "grid.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../" + file), "utf8"), scope);
+  }
+  const open = async (place = "C1") => {
+    const found = new Map(parts.map(id => [id, node("div")]));
+    // As Zotero leaves them: no style of their own.
+    for (const part of found.values()) Object.assign(part.style, { visibility: "", position: "" });
+    const itemMenu = node("menupopup");
+    node("popupset").append(itemMenu);
+    const doc = { documentElement: node("window"), createElementNS: (ns, tag) => node(tag), createXULElement: tag => node(tag),
+      getElementById: id => id === "zotero-itemmenu" ? itemMenu : found.get(id) || null };
+    const binding = { added: 0, addListener() { this.added++; }, removeListener() { this.added--; } };
+    const view = { onRefresh: binding, onSelect: binding, collectionTreeRow: { id: place },
+      getSortedItems: () => [], getSelectedItems: () => [] };
+    const timers = { intervals: new Set(), listeners: new Map() };
+    const window = { document: doc, ZoteroPane: { itemsView: view },
+      ResizeObserver: class { observe() { timers.observing = true; } disconnect() { timers.observing = false; } },
+      setInterval() { timers.intervals.add(++serial); return serial; }, clearInterval(id) { timers.intervals.delete(id); },
+      setTimeout: () => ++serial, clearTimeout() {}, requestAnimationFrame: () => ++serial, cancelAnimationFrame() {},
+      addEventListener(type, listener) { timers.listeners.set(type, listener); },
+      removeEventListener(type) { timers.listeners.delete(type); } };
+    const controller = new scope.LibraryIconView(window, "file:///plugin/");
+    Object.assign(controller, { found, timers, binding });
+    grids.push(controller);
+    await controller.init();
+    return controller;
+  };
+  return { Zotero, prefs, observers, notifier, errors, grids, open, scope };
 }
 
 // Objects made inside the plugin's context compare by structure once copied into this one.
@@ -432,4 +495,264 @@ test("a view with a fixed order disables the sort control", async () => {
   view.isSortable = true;
   controller.updateSort();
   assert.equal(controller.sortButton.disabled, false);
+});
+
+// Two library tabs, or two windows, each have a grid: what one stores, the other follows.
+const shelf = () => ({
+  8: { id: 8, libraryID: 1, key: "AAAA2345" }, 9: { id: 9, libraryID: 1, key: "BBBB2345" },
+  20: { id: 20, libraryID: 1, key: "ITEM2345" }, 21: { id: 21, libraryID: 1, key: "ITEM3456" },
+  30: { id: 30, libraryID: 1, key: "FILE2345", parentItemID: 20 }, 31: { id: 31, libraryID: 1, key: "FILE3456", parentItemID: 21 }
+});
+
+test("every grid follows the size, the titles, the view, the pages, the files and the shortcut stored by another", async () => {
+  const items = shelf();
+  const { Zotero, prefs, open, errors } = live({ items, prefs: { "libraryIconView.shortcutKey": "G" } });
+  const first = await open("C1"), second = await open("C1"), elsewhere = await open("C2");
+  first.setSize(240);
+  first.persistSize();
+  assert.deepEqual([prefs.get("libraryIconView.size"), second.size, Number(second.slider.value)], [240, 240, 240]);
+  first.setCaptions(false);
+  assert.deepEqual([second.captions, second.root.getAttribute("data-captions")], [false, "false"]);
+  // The page of a PDF and the file of an item: the other grid asks its cards again.
+  const asked = [];
+  second.refresh = force => asked.push(force);
+  first.setPreviewPage(8, 3);
+  assert.deepEqual(plain(second.pages), { "1/AAAA2345": 3 });
+  first.setPreviewFile(items[20], items[30]);
+  assert.deepEqual(plain(second.choices), { "1/ITEM2345": "FILE2345" });
+  assert.deepEqual(asked, [true, true]);
+  delete second.refresh;
+  // Each collection has its view: the grid on the same one follows, the one elsewhere stays.
+  first.toggle();
+  assert.deepEqual([first.enabled, second.enabled, elsewhere.enabled], [false, false, true]);
+  assert.equal(second.root.hidden, true);
+  second.toggle();
+  assert.deepEqual([first.enabled, second.enabled, elsewhere.enabled], [true, true, true]);
+  assert.deepEqual(JSON.parse(prefs.get("libraryIconView.viewModes")), { C1: true });
+  // One view for every place: all the grids change together.
+  Zotero.Prefs.set("libraryIconView.perCollection", false);
+  elsewhere.toggle();
+  assert.deepEqual([first.enabled, second.enabled, elsewhere.enabled], [false, false, false]);
+  first.toggle();
+  assert.deepEqual([first.enabled, second.enabled, elsewhere.enabled], [true, true, true]);
+  // The letter of the shortcut, written by the settings page, shows in every tooltip.
+  assert.match(first.button.title, /⇧⌘G/);
+  Zotero.Prefs.set("libraryIconView.shortcutKey", "K");
+  assert.deepEqual([first, second, elsewhere].map(grid => /⇧⌘K/.test(grid.button.title)), [true, true, true]);
+  assert.deepEqual(errors, []);
+});
+
+test("a grid never writes a stale copy of the stored pages, files or views over another grid's change", async () => {
+  const items = shelf();
+  // Observers that are never told: each grid then only knows what it read when it started.
+  const { prefs, open } = live({ items, deaf: true });
+  const first = await open("C1"), second = await open("C2");
+  first.setPreviewPage(8, 3);
+  second.setPreviewPage(9, 5);
+  assert.deepEqual(JSON.parse(prefs.get("libraryIconView.previewPages")), { "1/AAAA2345": 3, "1/BBBB2345": 5 });
+  second.syncPage({ reason: null, mime: "application/pdf", attachmentID: 9, page: 4, pages: 4 });
+  assert.deepEqual(JSON.parse(prefs.get("libraryIconView.previewPages")), { "1/AAAA2345": 3, "1/BBBB2345": 4 });
+  first.setPreviewFile(items[20], items[30]);
+  second.setPreviewFile(items[21], items[31]);
+  assert.deepEqual(JSON.parse(prefs.get("libraryIconView.previewFiles")), { "1/ITEM2345": "FILE2345", "1/ITEM3456": "FILE3456" });
+  first.toggle();
+  second.toggle();
+  assert.deepEqual(JSON.parse(prefs.get("libraryIconView.viewModes")), { C1: false, C2: false });
+});
+
+// What must be true once a grid is gone, whatever went wrong on the way.
+function assertGone(grid, { notifier }, label) {
+  const tree = grid.found.get("zotero-items-tree"), pane = grid.found.get("zotero-items-pane");
+  assert.equal(notifier.size, 0, label + ": Zotero's notifier is left");
+  assert.equal(grid.timers.intervals.size, 0, label + ": the poll is stopped");
+  assert.equal(grid.timers.listeners.size, 0, label + ": the window has no listener left");
+  assert.ok(!grid.timers.observing, label + ": the size of the pane is no longer watched");
+  assert.equal(grid.binding.added, 0, label + ": Zotero's item view has no listener left");
+  for (const name of ["root", "style", "button", "sortMenu", "pageMenu", "fileMenu", "optionsMenu"]) {
+    assert.ok(!grid[name] || grid[name].removed, label + ": " + name + " is removed");
+  }
+  assert.deepEqual([tree.getAttribute("aria-hidden"), tree.style.visibility, pane.style.position], [null, "", ""],
+    label + ": Zotero's list is given back as it was");
+}
+
+test("every step of destroy() is tried even when another fails, and the failure is logged", async () => {
+  const fail = name => () => { throw new Error(name); };
+  const steps = {
+    drag: grid => { grid.endDrag = fail("drag"); },
+    drop: grid => { grid.clearFileDrop = fail("drop"); },
+    marquee: grid => { grid.endMarquee = fail("marquee"); },
+    size: grid => { grid.persistSize = fail("size"); },
+    shapes: grid => { grid.saveRatios = fail("shapes"); },
+    resize: grid => { grid.resize.disconnect = () => { grid.timers.observing = false; throw new Error("resize"); }; },
+    view: grid => { grid.binding.removeListener = function () { this.added--; throw new Error("view"); }; },
+    listener: grid => { grid.disposers.unshift(fail("listener")); },
+    engine: grid => { grid.engine.destroy = fail("engine"); },
+    element: grid => { grid.button.remove = function () { this.removed = true; throw new Error("element"); }; },
+    images: grid => { grid.previewImages.set(1, {}); grid.forgetPreview = fail("images"); }
+  };
+  for (const [name, breakIt] of Object.entries(steps)) {
+    const world = live();
+    const grid = await world.open();
+    assert.equal(grid.found.get("zotero-items-tree").getAttribute("aria-hidden"), "true");
+    breakIt(grid);
+    assert.doesNotThrow(() => grid.destroy(), name);
+    assertGone(grid, world, name);
+    assert.equal(world.observers.size, 0, name + ": no preference is watched any more");
+    assert.ok(world.errors.length >= 1 && world.errors.every(error => error.message === name), name + ": logged");
+    assert.doesNotThrow(() => grid.destroy(), name + ": a second call does nothing");
+  }
+  // Zotero itself refuses to forget an observer: the others are still removed.
+  for (const name of ["Prefs", "Notifier"]) {
+    const world = live();
+    const grid = await world.open();
+    const forget = world.Zotero[name].unregisterObserver;
+    let refused = false;
+    world.Zotero[name].unregisterObserver = id => {
+      if (!refused) { refused = true; throw new Error(name); }
+      forget(id);
+    };
+    assert.doesNotThrow(() => grid.destroy(), name);
+    if (name === "Prefs") {
+      assert.equal(world.observers.size, 1, "only the observer Zotero refused to forget is left");
+      assertGone(grid, world, name);
+    }
+    else assert.equal(world.observers.size, 0);
+    assert.equal(grid.root.removed, true, name);
+    assert.deepEqual(world.errors.map(error => error.message), [name]);
+  }
+});
+
+test("a grid that could not be built puts back only what it had changed", async () => {
+  // Zotero's toolbar is not where it was: init() gives up before it has noted anything.
+  const world = live({ parts: ["zotero-items-pane", "zotero-items-tree"] });
+  await assert.rejects(world.open(), /library pane unavailable/);
+  const early = world.grids[0];
+  early.destroy();
+  const tree = early.found.get("zotero-items-tree"), pane = early.found.get("zotero-items-pane");
+  assert.deepEqual([tree.getAttribute("aria-hidden"), tree.style.visibility, pane.style.position], [null, "", ""],
+    "nothing was noted, so nothing is written on Zotero's list");
+  // Zotero refuses the notifier, halfway through: what was added by then is taken away.
+  const late = live();
+  late.Zotero.Notifier.registerObserver = () => { throw new Error("refused"); };
+  await assert.rejects(late.open(), /refused/);
+  late.grids[0].destroy();
+  assertGone(late.grids[0], late, "halfway");
+  assert.deepEqual(late.errors, []);
+});
+
+test("the item menu opened from a card acts on what the grid shows selected", async () => {
+  const { controller } = fixture();
+  // 44 is selected in Zotero's list and has no card.
+  let selected = [1, 44];
+  const opened = [];
+  controller.items = [{ id: 1 }, { id: 2 }];
+  controller.view = { collectionTreeRow: { id: "C1" }, getSelectedItems: () => selected,
+    async selectItems(ids) { selected = [...ids]; } };
+  controller.window.ZoteroPane = { itemsView: controller.view, onItemsContextMenuOpen: () => opened.push([...selected]) };
+  await card(controller, { id: 1 }).fire("contextmenu", { preventDefault() {} });
+  assert.deepEqual(opened, [[1]], "Zotero builds its menu for the selected card alone");
+  // A card that is not selected is selected alone first, as in the list.
+  selected = [1, 44];
+  await card(controller, { id: 2 }).fire("contextmenu", { preventDefault() {} });
+  assert.deepEqual(opened, [[1], [2]]);
+  // If Zotero keeps the item without a card selected all the same, no menu is opened.
+  selected = [1, 44];
+  controller.view.selectItems = async () => {};
+  await card(controller, { id: 1 }).fire("contextmenu", { preventDefault() {} });
+  assert.deepEqual(opened, [[1], [2]], "no menu for a selection the grid does not show");
+});
+
+test("the renderer of saved pages is stopped with the grid, even while saved pages are switched off", async () => {
+  for (const setting of [true, false]) {
+    const world = live({ prefs: { "libraryIconView.snapshots": setting } });
+    const grid = await world.open();
+    assert.equal(grid.snapshots === null, !setting);
+    grid.destroy();
+    assert.equal(grid.pageRenderer.stopped, true, "saved pages " + (setting ? "on" : "off"));
+    assert.deepEqual(world.errors, []);
+  }
+});
+
+test("the grid's help and the tooltip of its slider name ⌘ on a Mac and Ctrl elsewhere", async () => {
+  for (const [isMac, key, other] of [[true, "⌘", "Ctrl"], [false, "Ctrl", "⌘"]]) {
+    for (const locale of ["en-US", "fr-FR"]) {
+      const grid = await live({ isMac, locale, prefs: { "libraryIconView.shortcutKey": "G" } }).open();
+      const help = grid.root.children.at(-1).textContent, zoom = grid.slider.parentNode.title;
+      assert.ok(help.includes(key) && zoom.includes(key), `${locale} ${key}: ${zoom}`);
+      assert.ok(!help.includes(other) && !zoom.includes(other), `${locale} ${key}: ${help}`);
+      assert.ok(grid.button.title.includes(isMac ? "⇧⌘G" : "Ctrl+Shift+G"));
+    }
+  }
+});
+
+test("a change Zotero announces always makes the grid read the list again", async () => {
+  const world = live();
+  const grid = await world.open();
+  const [observer] = [...world.notifier.values()];
+  const asked = [];
+  grid.scheduleRefresh = force => asked.push(force);
+  // Zotero announces an item it has not loaded yet: asking for it throws.
+  world.Zotero.Items.get = id => { throw new Error(`Item ${id} not yet loaded`); };
+  grid.missing.add(5);
+  observer.notify("modify", "item", [5]);
+  assert.deepEqual([asked, grid.missing.has(5)], [[true], false]);
+  assert.deepEqual(world.errors, [], "an item that is not loaded is nothing to report");
+  // Something else fails on the way: it is logged, and the list is read again all the same.
+  grid.engine.invalidate = () => { throw new Error("engine"); };
+  observer.notify("delete", "item", [6]);
+  assert.deepEqual([asked, world.errors.map(error => error.message)], [[true, true], ["engine"]]);
+  // Annotations have no card: a change to them alone still changes nothing.
+  world.Zotero.Items.get = () => ({ isAnnotation: () => true });
+  observer.notify("modify", "item", [7, 8]);
+  assert.equal(asked.length, 2);
+  observer.notify("refresh", "collection", []);
+  assert.equal(asked.length, 3);
+});
+
+// The settings page (prefs-pane.js), around stand-ins for its elements and for Zotero.
+function settingsPage({ prefs = {} } = {}) {
+  prefs = new Map(Object.entries(prefs));
+  const observers = new Map(), listeners = new Map();
+  let serial = 0;
+  const Zotero = { locale: "en-US", isMac: true, getMainWindow: () => null, logError(error) { throw error; },
+    Prefs: { get: name => prefs.get(name),
+      set(name, value) { prefs.set(name, value); for (const entry of [...observers.values()]) if (entry.name === name) entry.handler(value); },
+      registerObserver(name, handler) { observers.set(++serial, { name, handler }); return serial; },
+      unregisterObserver(id) { observers.delete(id); } } };
+  const scope = vm.createContext({ Zotero, document: { addEventListener() {} } });
+  for (const file of ["strings.js", "model.js", "prefs-pane.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../" + file), "utf8"), scope);
+  }
+  const boxes = ["creator", "year", "publication", "tags"].map(field => {
+    const box = node("checkbox");
+    box.setAttribute("data-ziv-field", field);
+    return box;
+  });
+  const named = new Map(["#ziv-prefs-shortcut-label", "#ziv-prefs-shortcut", "#ziv-prefs-empty", "#ziv-prefs-usage"]
+    .map(id => [id, node("input")]));
+  // Zotero tells the page itself that the settings close, before it destroys the
+  // scope of the script: a listener put on the window would come too late.
+  const window = { addEventListener(type) { throw new Error("too late for a listener on the window: " + type); } };
+  const root = { ownerDocument: { defaultView: window }, querySelector: id => named.get(id),
+    querySelectorAll: selector => selector === "[data-ziv-field]" ? boxes : [],
+    addEventListener(type, listener) { listeners.set(type, listener); } };
+  scope.ZotGridPane.init(root);
+  return { Zotero, prefs, observers, boxes, close: () => listeners.get("unload")?.() };
+}
+
+test("the boxes of the settings page follow what the grid's own menu puts under a card", () => {
+  const { Zotero, observers, boxes, close } = settingsPage({ prefs: { "libraryIconView.captionFields": "creator,year" } });
+  const checked = () => boxes.filter(box => box.checked).map(box => box.getAttribute("data-ziv-field"));
+  assert.deepEqual(checked(), ["creator", "year"]);
+  // The options menu of the grid writes the same preference while the settings are open.
+  Zotero.Prefs.set("libraryIconView.captionFields", "creator,tags");
+  assert.deepEqual(checked(), ["creator", "tags"]);
+  // A box of the page still writes it, and the page is not confused by its own change.
+  boxes[1].checked = true;
+  boxes[1].fire("command");
+  assert.equal(Zotero.Prefs.get("libraryIconView.captionFields"), "creator,year,tags");
+  assert.deepEqual(checked(), ["creator", "year", "tags"]);
+  // The settings window closes: nothing is left watching the preference.
+  close();
+  assert.equal(observers.size, 0);
 });

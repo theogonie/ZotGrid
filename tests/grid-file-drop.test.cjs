@@ -1,3 +1,5 @@
+// Files dropped on the grid (grid.js): every drop goes through Zotero's own item view, on
+// a card or on the empty space, and the highlighting is removed whatever happens.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
