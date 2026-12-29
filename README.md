@@ -26,7 +26,7 @@ The captures use made-up files and notes in a disposable Zotero profile, with Zo
 
 Built for **Zotero 9, 10 and 11**. Version 0.4.1 was checked in **Zotero 10.0.11 and Zotero 11.0 on macOS** only, on isolated profiles with made-up files, in French and in English; Zotero 9, Windows and Linux were not tried with this version.
 
-1. Download **`ZotGrid-0.4.1.xpi`** from the [latest release](https://github.com/theochass/ZotGrid/releases/latest). The source-code ZIP and TAR archives cannot be installed as plugins.
+1. Download **`ZotGrid-0.4.2.xpi`** from the [latest release](https://github.com/theogonie/ZotGrid/releases/latest). The source-code ZIP and TAR archives cannot be installed as plugins.
 2. In Zotero, choose **Tools → Plugins**.
 3. Open the gear menu, choose **Install Plugin From File…**, and select the XPI.
 4. Restart Zotero if prompted.
@@ -230,6 +230,10 @@ Changed files: `grid.js`, `grid.css`, `model.js`, `thumbnails.js`, `thumbnail-re
 - **What Zotero does by itself with a saved page.** Zotero opens a saved page on two occasions of its own: its item pane previews the selected file, and it reads the text of a page just added in a hidden browser, to index it. In these checks, a request for an image that the page names reached the server through them. With the plugin switched off, a script that adds and selects saved pages saw it in 1 round of 40, in each of three runs. In the whole checks, where the plugin is active and Zotero's preview already replaced, it arrived in 2 runs out of 15: the server's log shows the request leaving the hidden browser of the indexing 12 ms after that browser started, while the plugin was drawing nothing. Adding pages over and over on its own did not show it again (300 pages with the plugin switched off, 220 with it on), so what triggers it is not understood. The checks replace both by stand-ins, so that the servers count what the plugin lets out, and `tests/runtime/zotero-alone.js` puts them back. Both openings are Zotero's own code, in which ZotGrid takes no part.
 - **Open Library.** In the checks its answers are made up and the look-up is pointed at the counting server: nothing is sent to openlibrary.org. The real service was asked twice by hand, for an ISBN it has and for one it does not.
 - **Not tried:** an existing library, a real keyboard, mouse or trackpad, Windows, Linux, and any Zotero other than 10.0.11. The package accepts Zotero 9, which was not tried with this version.
+
+### Version 0.4.2
+
+The GitHub account that publishes the plugin was renamed: the address where the plugin looks for its updates follows. The plugin's code is that of 0.4.1.
 
 ### Version 0.4.1
 

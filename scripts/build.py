@@ -38,7 +38,7 @@ RUNTIME_FILES = (
 )
 # Where the packages are published. The update address of the manifest and the
 # download address written in updates.json are both built on it.
-RELEASES = "https://github.com/theochass/ZotGrid/releases"
+RELEASES = "https://github.com/theogonie/ZotGrid/releases"
 
 
 # Add one file to the archive with a fixed date, fixed permissions and no other

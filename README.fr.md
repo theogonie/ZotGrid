@@ -28,7 +28,7 @@ Ce document est la traduction de [README.md](README.md). En cas d'écart, la ver
 
 Conçu pour **Zotero 9, 10 et 11**. La version 0.4.1 n'a été vérifiée que dans **Zotero 10.0.11 et Zotero 11.0 sous macOS**, sur des profils isolés avec des fichiers inventés, en français et en anglais ; Zotero 9, Windows et Linux n'ont pas été essayés avec cette version.
 
-1. Télécharger **`ZotGrid-0.4.1.xpi`** depuis la [dernière release](https://github.com/theochass/ZotGrid/releases/latest). Les archives ZIP et TAR du code source ne peuvent pas être installées comme extensions.
+1. Télécharger **`ZotGrid-0.4.2.xpi`** depuis la [dernière release](https://github.com/theogonie/ZotGrid/releases/latest). Les archives ZIP et TAR du code source ne peuvent pas être installées comme extensions.
 2. Dans Zotero, choisir **Outils → Extensions**.
 3. Ouvrir le menu de la roue dentée, choisir **Install Plugin From File…** et sélectionner le fichier XPI.
 4. Redémarrer Zotero si cela est demandé.
@@ -232,6 +232,10 @@ Fichiers modifiés : `grid.js`, `grid.css`, `model.js`, `thumbnails.js`, `thumbn
 - **Ce que Zotero fait de lui-même avec une page enregistrée.** Zotero ouvre une page enregistrée en deux occasions qui lui sont propres : son panneau de droite prévisualise le fichier sélectionné, et il lit le texte d'une page qui vient d'être ajoutée dans un navigateur caché, pour l'indexer. Dans ces contrôles, une requête pour une image que la page désigne a atteint le serveur par ces ouvertures. Extension désactivée, un script qui ajoute et sélectionne des pages enregistrées l'a constaté dans 1 tour sur 40, lors de chacun de ses trois passages. Dans les contrôles complets, où l'extension est active et l'aperçu de Zotero déjà remplacé, elle est arrivée dans 2 passages sur 15 : le journal du serveur montre la requête partir du navigateur caché de l'indexation 12 ms après son démarrage, alors que l'extension ne dessinait rien. Ajouter des pages à la chaîne, isolément, ne l'a pas reproduit (300 pages extension désactivée, 220 extension active) : ce qui le déclenche n'est donc pas compris. Les contrôles remplacent ces deux ouvertures par des substituts, pour que les serveurs comptent ce que l'extension laisse sortir, et `tests/runtime/zotero-alone.js` les rétablit. Ces deux ouvertures relèvent du code de Zotero, et ZotGrid n'y prend aucune part.
 - **Open Library.** Dans les contrôles, ses réponses sont fabriquées et la recherche est dirigée vers le serveur de comptage : rien n'est envoyé à openlibrary.org. Le vrai service a été interrogé deux fois à la main, pour un ISBN qu'il connaît et pour un autre qu'il ne connaît pas.
 - **Non essayé :** une bibliothèque existante, un clavier, une souris ou un trackpad réels, Windows, Linux, et tout Zotero autre que le 10.0.11. Le paquet accepte Zotero 9, qui n'a pas été essayé avec cette version.
+
+### Version 0.4.2
+
+Le compte GitHub qui publie l'extension a changé de nom : l'adresse où l'extension cherche ses mises à jour suit. Le code de l'extension est celui de la 0.4.1.
 
 ### Version 0.4.1
 
